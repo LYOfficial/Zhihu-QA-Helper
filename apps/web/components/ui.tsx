@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import { createPortal } from "react-dom";
 
@@ -170,15 +172,16 @@ export function FitMeter({ value, blue }: { value: number; blue?: boolean }) {
 }
 
 export function StatusStamp({ status }: { status: string }) {
+  const t = useThemeCopy();
   const map: Record<string, { text: string; cls: string }> = {
-    inbox: { text: "待阅", cls: "grey" },
-    researching: { text: "拟稿", cls: "" },
-    pending_review: { text: "待批", cls: "" },
+    inbox: { text: t("待回答", "待阅"), cls: "grey" },
+    researching: { text: t("生成中", "拟奏中"), cls: "" },
+    pending_review: { text: t("待定稿", "待批"), cls: "" },
     answered: { text: "已答", cls: "moss" },
     dismissed: { text: "弃用", cls: "grey" },
   };
   const s = map[status] || { text: status, cls: "grey" };
-  return <span className={`stamp ${s.cls}`}>{s.text}</span>;
+  return <span className={`status-label ${s.cls}`}>{s.text}</span>;
 }
 
 export function Toggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {

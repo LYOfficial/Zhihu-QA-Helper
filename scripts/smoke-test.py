@@ -273,6 +273,63 @@ class Smoke:
             database.execute("UPDATE account SET zhihu_id='first-account' WHERE id=1")
         print("PASS 知乎开放平台设置：外链、凭证测试、保存、重载不回显、账户隔离、关闭、移除")
 
+    def check_workspace_themes(self, page, output):
+        with sqlite3.connect(self.directory / "zhihu-qa.db") as db:
+            db.execute("UPDATE profile_meta SET status='ready', summary='常回答铁路信号问题', evidence='[\"测试线路配置记录\"]' WHERE id=1")
+            db.execute("INSERT OR REPLACE INTO profile_terms (id,kind,label,keywords,weight) VALUES (?,?,?,?,?)",
+                       ("theme-term", "primary", "铁路", '["信号"]', 0.9))
+            db.execute("INSERT OR REPLACE INTO sources (id,domain,name,base_url,kind) VALUES (?,?,?,?,?)",
+                       ("theme-source", "铁路", "测试手册", "https://example.org/manual", "official"))
+            db.execute("INSERT INTO events (kind,title,detail,created_at) VALUES ('job','任务完成',?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                       ("初稿和素材已保存，等待人工批阅",))
+        screens = [
+            ("/", "概览", "御案总览"), ("/inbox/", "问题收件箱", "奏章房"), ("/desk/?id=rail", "写作台", "御批案"),
+            ("/profile/", "领域画像", "专长册"), ("/sources/", "资料来源", "典籍库"), ("/stats/", "活动统计", "奏事簿"),
+            ("/answers/", "历史作答", "批答存档"), ("/settings/", "设置", "御案设置"),
+        ]
+        for paper in (False, True):
+            if paper:
+                page.locator(".theme-toggle").click()
+            for path, modern_name, paper_name in screens:
+                page.goto(self.base + path)
+                page.get_by_role("heading", level=1, name=paper_name if paper else modern_name, exact=True).wait_for()
+                assert page.locator(".page-scroll").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+                if not paper:
+                    text = page.locator(".app").inner_text()
+                    assert all(word not in text for word in ("奏章", "批阅", "御批", "待批", "翰林院"))
+                if path == "/":
+                    summary = page.locator(".disclosure > summary")
+                    summary.click()
+                    expected = "奏稿与考据已备" if paper else "回答草稿和素材已保存"
+                    page.locator(".activity-line").filter(has_text=expected).first.wait_for()
+                    assert "等待人工批阅" not in page.locator(".disclosure").inner_text()
+                    summary.click()
+                if path == "/desk/?id=rail":
+                    page.locator(".manuscript-heading").get_by_text(QUESTION, exact=True).wait_for()
+                    assert not page.locator(".desk-side").is_visible()
+                if path == "/profile/":
+                    page.get_by_role("button", name="编辑 ›").first.click()
+                    page.get_by_label("关键词与别名").fill("信号、区段")
+                    page.get_by_role("button", name="应用修改").click()
+                    page.get_by_role("button", name="保存", exact=True).click()
+                    wait_for(lambda: any("区段" in term["keywords"] for term in self.request("/profile")["terms"]))
+                    page.locator(".pending-changes").wait_for(state="hidden")
+                if path == "/sources/":
+                    switch = page.get_by_role("button", name="启用 测试手册")
+                    switch.click()
+                    wait_for(lambda: switch.get_attribute("aria-pressed") == "false")
+                    page.get_by_role("button", name="已停用", exact=True).click()
+                    page.get_by_role("button", name="查看 测试手册 详情").click()
+                    page.get_by_label("可信度").select_option("5")
+                    wait_for(lambda: any(s["trust"] == 5 for s in self.request("/sources")["sources"] if s["id"] == "theme-source"))
+                    page.get_by_role("dialog", name="测试手册").get_by_role("button", name="关闭", exact=True).click()
+                    switch.click()
+                    wait_for(lambda: not switch.count())
+                    page.get_by_role("button", name="全部", exact=True).click()
+                page.screenshot(path=output / f"{'paper' if paper else 'modern'}-{modern_name}.png")
+        page.locator(".theme-toggle").click()
+        print("PASS 双主题：八页导航、持久化、稿件原题、领域编辑与来源筛选保存")
+
     def test_browser(self, output):
         from playwright.sync_api import sync_playwright
 
@@ -289,7 +346,7 @@ class Smoke:
             page.goto(self.base)
             login = page.get_by_role("button", name="使用知乎账号登录")
             login.click()
-            page.get_by_role("status").filter(has_text="正在等待知乎授权").wait_for()
+            page.get_by_role("status").filter(has_text="请在浏览器完成知乎授权").wait_for()
             page.get_by_role("button", name="取消授权等待").click()
             login.wait_for()
             page.screenshot(path=output / "oauth-login.png")
@@ -327,10 +384,11 @@ class Smoke:
             assert abs(bounds["y"] + bounds["height"] / 2 - 429) < 4
             page.screenshot(path=output / "import-questions.png")
             dialog.get_by_role("button", name="完成").click()
-            assert "另一条测试问题" in page.locator(".memorial").first.inner_text()
+            assert "另一条测试问题" in page.locator("article.question-row").first.inner_text()
             print("PASS 界面：精简设置、六步引导、模式切换、分享文本批量导入与置顶")
             page.goto(self.base + "/desk/?id=rail")
             editor = page.get_by_role("textbox", name="回答正文")
+            page.get_by_role("button", name="编辑", exact=True).click()
             editor.wait_for()
             logo = page.locator(".app-titlebar-brand img")
             assert logo.evaluate("img => img.complete && img.naturalWidth > 0")
@@ -344,10 +402,12 @@ class Smoke:
             wait_for(lambda: self.draft()["markdown"] == updated)
             page.get_by_role("button", name="预览", exact=True).click()
             page.get_by_text("离开页面前输入的文字。", exact=True).wait_for()
+            page.get_by_role("button", name="资料与核查").click()
             evidence = page.get_by_text("背景 · 发布方", exact=True)
             evidence.click()
             page.get_by_text("仅适用于演示线路，不覆盖其他设置。", exact=True).wait_for()
             assert evidence.locator("..").evaluate("element => element.scrollWidth <= element.clientWidth + 1")
+            page.locator(".desk-side .view-tabs button").filter(has_text="配图").click()
             page.get_by_role("button", name="找配图", exact=True).click()
             search = page.get_by_role("button", name="自动搜图")
             search.click()
@@ -375,41 +435,51 @@ class Smoke:
             thoughts.fill("先核对问题的前提。")
             wait_for(lambda: self.request("/drafts/other")["direction"] == "先核对问题的前提。")
 
-            page.get_by_role("button", name="弃用", exact=True).click()
+            page.get_by_role("button", name="更多").click()
+            page.get_by_role("button", name="弃用问题", exact=True).click()
             page.get_by_role("button", name="确认弃用").click()
             wait_for(lambda: self.request("/questions/other")["status"] == "dismissed")
             page.goto(self.base + "/inbox/")
-            page.get_by_role("button", name="已弃用").click()
-            page.get_by_role("button", name="恢复到待解答").click()
-            page.get_by_role("button", name="恢复到待解答").wait_for(state="detached")
-            page.get_by_role("button", name="待阅").click()
+            page.get_by_label("归档筛选").select_option("dismissed")
+            page.get_by_role("button", name="恢复", exact=True).click()
+            page.get_by_role("button", name="恢复", exact=True).wait_for(state="detached")
+            page.get_by_role("button", name="待回答").click()
             page.get_by_role("button", name="另一条测试问题").wait_for()
             restored = self.request("/questions/other")
             assert (restored["status"], restored["bucket"]) == ("inbox", "queue")
 
             page.goto(self.base + "/desk/?id=rail")
             reset = page.get_by_role("button", name="清空并重新拟稿")
+            page.get_by_role("button", name="更多").click()
             reset.click()
             page.get_by_role("button", name="取消").click()
             assert self.draft()["markdown"] == updated
+            page.get_by_role("button", name="编辑", exact=True).click()
             editor.fill(updated + "\n\n清空前的最新改动。")
+            page.get_by_role("button", name="更多").click()
             reset.click()
             page.get_by_role("button", name="确认清空").click()
-            page.get_by_role("button", name="生成初稿").wait_for()
+            page.get_by_role("button", name="生成回答草稿").wait_for()
             assert self.request("/questions/rail")["status"] == "inbox"
             blank = self.draft()
             assert blank["markdown"] == "" and blank["wordCount"] == 0
             assert not any(blank[field] for field in ("doubts", "citations", "warnings"))
             assert blank["images"] == assets and not self.stage()["resumable"]
             page.reload()
-            page.get_by_role("button", name="生成初稿").wait_for()
+            page.get_by_role("button", name="生成回答草稿").wait_for()
             assert thoughts.input_value() == "" and self.draft()["markdown"] == ""
+            page.get_by_role("button", name="资料与核查").click()
+            page.locator(".desk-side .view-tabs button").filter(has_text="配图").click()
+            assert page.locator(".img-card").count() == len(assets)
+            page.locator(".img-card").first.click()
+            assert thoughts.input_value() == ""
+            page.get_by_role("button", name="关闭资料栏").click()
             previous_job = self.stage()["job"]["id"]
             collect_count = Agent.calls["collect"]
             thoughts.fill("这是重新拟稿时填写的判断。")
             Agent.review_release.clear()
             try:
-                page.get_by_role("button", name="生成初稿").click()
+                page.get_by_role("button", name="生成回答草稿").click()
                 timer = page.get_by_role("progressbar", name="本轮核查已用时间")
                 timer.wait_for(timeout=20_000)
                 assert timer.get_attribute("max") == "90"
@@ -421,6 +491,8 @@ class Smoke:
             wait_for(lambda: self.stage()["job"]["id"] != previous_job and self.stage()["job"]["state"] == "done")
             assert Agent.calls["collect"] == collect_count + 1 and FIRST_DRAFT in self.draft()["markdown"]
             assert self.draft()["direction"] == "这是重新拟稿时填写的判断。"
+            page.set_viewport_size({"width": 1280, "height": 840})
+            self.check_workspace_themes(page, output)
             assert not errors, errors
             browser.close()
             print("PASS 界面：登录可重试、Logo 对齐、刷新恢复、搜图、导入去重、窄窗口、切换问题")

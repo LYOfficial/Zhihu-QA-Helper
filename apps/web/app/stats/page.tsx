@@ -1,48 +1,27 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import { Empty, Spinner, SectionTitle } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useLoad, usePoll } from "@/lib/hooks";
 import type { DomainCount, Question, StatsOverview, StatsPoint } from "@/lib/types";
 
-function level(v: number, max: number): 0 | 1 | 2 | 3 {
-  if (v <= 0) return 0;
-  const r = v / Math.max(1, max);
-  if (r > 0.66) return 3;
-  if (r > 0.33) return 2;
-  return 1;
-}
-
-function HeatStrip({ points }: { points: StatsPoint[] }) {
-  const maxC = Math.max(1, ...points.map((p) => p.collected));
-  const maxA = Math.max(1, ...points.map((p) => p.answered));
-  return (
-    <div className="heat">
-      {points.map((p, i) => (
-        <div className="heat-col" key={p.date}>
-          <div
-            className="heat-cell"
-            data-lv={level(p.collected, maxC)}
-            title={`${p.date} · 收录 ${p.collected} 个问题`}
-          >
-            {p.collected > 0 ? p.collected : ""}
-          </div>
-          <div
-            className="heat-cell alt"
-            data-lv={level(p.answered, maxA)}
-            title={`${p.date} · 完成 ${p.answered} 篇回答`}
-          >
-            {p.answered > 0 ? p.answered : ""}
-          </div>
-          <span className="heat-date">{(i === 0 || i === points.length - 1) ? p.date.slice(5) : p.date.slice(8)}</span>
-        </div>
-      ))}
-    </div>
-  );
+function ActivityChart({ points, collected, answered }: { points: StatsPoint[]; collected: string; answered: string }) {
+  const max = Math.max(1, ...points.flatMap(point => [point.collected, point.answered]));
+  return <div className="activity-chart" role="list" aria-label="每日收录与作答">
+    {points.map((p,i) => <div className="chart-day" key={p.date} role="listitem" tabIndex={0}
+      aria-label={`${p.date}，${collected} ${p.collected}，${answered} ${p.answered}`}>
+      <div className="chart-bars"><i style={{height:`${p.collected / max * 100}%`}} /><i style={{height:`${p.answered / max * 100}%`}} /></div>
+      <small>{i === 0 || i === points.length-1 || i % 3 === 0 ? p.date.slice(5) : " "}</small>
+      <span className="chart-tooltip">{p.date}<br />{collected} {p.collected} · {answered} {p.answered}</span>
+    </div>)}
+  </div>;
 }
 
 export default function StatsPage() {
+  const t = useThemeCopy();
   const st = useLoad<StatsOverview>(() => api.get("/api/stats/overview"));
   usePoll(() => void st.reload(true), 5000, true);
   const se = useLoad<{ series: StatsPoint[] }>(() => api.get("/api/stats/series?days=14"));
@@ -60,13 +39,13 @@ export default function StatsPage() {
       <header className="page-head">
         <div>
           <h1 className="page-title">
-            数据与产出 <small>LEDGER</small>
+            {t("活动统计","奏事簿")}
           </h1>
-          <p className="page-sub">回顾问题收录、写作产出与知乎互动。</p>
+          <p className="page-sub">{t("回看问题收录和实际完成的回答。","按日记下收呈的奏章与已作的批答。")}</p>
         </div>
       </header>
 
-      <div className="page-body">
+      <div className="page-body flows">
 
       {!s ? (
         <div style={{ padding: 30, color: "var(--ink-3)" }}>
@@ -74,57 +53,21 @@ export default function StatsPage() {
         </div>
       ) : (
         <>
-          <div className="ledger">
-            <div className="ledger-cell">
-              <div className="ledger-label">累计收录</div>
-              <div className="ledger-value">{s.totalQuestions}</div>
-              <div className="ledger-hint">含已回答与已弃用</div>
-            </div>
-            <div className="ledger-cell accent">
-              <div className="ledger-label">待批阅</div>
-              <div className="ledger-value">{s.pendingReview}</div>
-              <div className="ledger-hint">素材就绪</div>
-            </div>
-            <div className="ledger-cell">
-              <div className="ledger-label">已回答</div>
-              <div className="ledger-value">{s.answered}</div>
-              <div className="ledger-hint">归档率 {(s.hitRate * 100).toFixed(0)}%</div>
-            </div>
-            <div className="ledger-cell">
-              <div className="ledger-label">{s.voteups30d != null ? "获赞（30 天）" : "已同步作答获赞"}</div>
-              <div className="ledger-value">{(s.voteups30d ?? s.syncedAnswerVoteups)?.toLocaleString("zh-CN") ?? "—"}</div>
-              <div className="ledger-hint">{s.voteupsThrough ? "统计截至 " + s.voteupsThrough : s.syncedAnswerVoteups != null ? "已同步回答累计赞同" : "同步作答后查看"}</div>
-            </div>
-            <div className="ledger-cell">
-              <div className="ledger-label">本地占用</div>
-              <div className="ledger-value">
-                {s.imagesBytes >= 1024 * 1024
-                  ? (s.imagesBytes / 1024 / 1024).toFixed(1)
-                  : (s.imagesBytes / 1024).toFixed(0)}
-                <em>{s.imagesBytes >= 1024 * 1024 ? "MB" : "KB"}</em>
-              </div>
-              <div className="ledger-hint">{s.images} 张配图</div>
-            </div>
-          </div>
-
-          <SectionTitle right={<span className="dim">近 14 天</span>}>收录与成稿</SectionTitle>
-          <div style={{ border: "1px solid var(--rule)", padding: "16px 14px 10px", background: "var(--paper-raised)" }}>
-            <HeatStrip points={points} />
-            <div style={{ display: "flex", gap: 18, fontSize: 11, color: "var(--ink-3)", padding: "10px 2px 2px", alignItems: "center" }}>
-              <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                <i style={{ width: 9, height: 9, background: "var(--blue)", opacity: 0.75, display: "inline-block" }} />
-                上行 · 收录问题
-              </span>
-              <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                <i style={{ width: 9, height: 9, background: "var(--cinnabar)", opacity: 0.55, display: "inline-block" }} />
-                下行 · 完成回答
-              </span>
-            </div>
-          </div>
-
-          <div className="split mt-24">
-            <div>
-              <SectionTitle count={domains.length}>领域分布</SectionTitle>
+          <section className="surface trend-panel">
+            <SectionTitle right={points.length ? `${points[0].date.slice(5)} — ${points[points.length-1].date.slice(5)}` : ""}>{t("近 14 天的收录与作答","近十四日收呈与批答")}</SectionTitle>
+            {se.error ? <p role="alert">{se.error} <button className="btn btn-sm" onClick={() => void se.reload()}>重试</button></p> : !points.length ? <p className="dim">{se.loading ? "正在读取每日数据…" : "暂无记录。"}</p> : <>
+              <div className="trend-counts"><div><small>{t("收录问题","收呈奏章")}</small><strong>{points.reduce((total, point) => total + point.collected, 0)}</strong></div>
+                <div><small>{t("完成回答","完成批答")}</small><strong>{points.reduce((total, point) => total + point.answered, 0)}</strong></div></div>
+              <div className="chart-key"><span>{t("收录问题","收呈奏章")}</span><span>{t("完成回答","完成批答")}</span></div>
+              <ActivityChart points={points} collected={t("收录问题","收呈奏章")} answered={t("完成回答","完成批答")} /></>}
+          </section>
+          <section><SectionTitle>{t("其他指标","总簿")}</SectionTitle><div className="surface metric-grid">
+            <div><small>{t("累计收录","累计收呈")}</small><strong>{s.totalQuestions}</strong></div>
+            <div title={`归档率 ${(s.hitRate * 100).toFixed(0)}%`}><small>{t("累计已回答","累计批答")}</small><strong>{s.answered}</strong></div>
+            <div><small>{t("待定稿","候批奏稿")}</small><strong>{s.pendingReview}</strong></div>
+            <div title={s.voteupsThrough ? "统计截至 "+s.voteupsThrough : undefined}><small>{s.voteups30d != null ? "近 30 天获赞" : "已同步作答获赞"}</small><strong>{(s.voteups30d ?? s.syncedAnswerVoteups)?.toLocaleString("zh-CN") ?? "—"}</strong></div>
+          </div></section>
+          <details className="disclosure"><summary>领域分布 <span>{domains.length} 个领域</span></summary>
               {domains.length === 0 ? (
                 <Empty glyph="账">还没有数据。</Empty>
               ) : (
@@ -152,10 +95,9 @@ export default function StatsPage() {
                   </div>
                 ))
               )}
-            </div>
-
-            <aside>
-              <SectionTitle>产出效率</SectionTitle>
+          </details>
+          <details className="disclosure"><summary>{t("产出效率与本地占用","拟稿用时与本地占用")}</summary>
+              <div className="kv"><span>本地配图</span><b>{s.images} 张 · {(s.imagesBytes / (1024 * 1024)).toFixed(1)} MB</b></div>
               <div className="kv">
                 <span>已生成初稿</span>
                 <b>{s.drafts}</b>
@@ -179,8 +121,7 @@ export default function StatsPage() {
                 「节省时间」按每篇初稿人工查阅资料约 25 分钟估算，不含你自己落笔的时间——
                 那部分本来就不该被替代。
               </p>
-            </aside>
-          </div>
+          </details>
         </>
       )}
     </div>

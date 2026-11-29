@@ -1,14 +1,15 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
+import { useSearchParams } from "next/navigation";
 import MemorialRow from "@/components/MemorialRow";
 import ImportQuestions from "@/components/ImportQuestions";
 import {
   Empty,
-  IconRefresh,
   IconSearch,
   Modal,
-  SectionTitle,
 } from "@/components/ui";
 import { api, toast } from "@/lib/api";
 import { questionOpportunity } from "@/lib/creator-metrics";
@@ -16,17 +17,15 @@ import { clearDraftRecovery } from "@/lib/draft-recovery";
 import { useLoad, usePoll } from "@/lib/hooks";
 import type { DomainCount, Job, Question, Session } from "@/lib/types";
 
-const TABS = [
-  { key: "todo", label: "全部待办" },
-  { key: "pending_review", label: "待批" },
-  { key: "inbox", label: "待阅" },
-  { key: "researching", label: "拟稿中" },
-  { key: "answered", label: "已回答" },
-  { key: "dismissed", label: "已弃用" },
-];
-
-export default function InboxPage() {
-  const [tab, setTab] = React.useState("todo");
+function Inbox() {
+  const t = useThemeCopy();
+  const params = useSearchParams();
+  const view = params.get("view");
+  const startTab = view === "selected" || view === "pending_review" ? view : "todo";
+  const [tab, setTab] = React.useState<string>(startTab);
+  const [more, setMore] = React.useState(false);
+  const [page, setPage] = React.useState(0);
+  React.useEffect(() => { setTab(startTab); }, [startTab]);
   const [domain, setDomain] = React.useState("all");
   const [kw, setKw] = React.useState("");
   const [sort, setSort] = React.useState("fit");
@@ -111,6 +110,8 @@ export default function InboxPage() {
     let l = [...all];
     if (tab === "todo") {
       l = l.filter((x) => ["inbox", "researching", "pending_review"].includes(x.status));
+    } else if (tab === "selected") {
+      l = l.filter((x) => x.status === "inbox" && x.bucket === "selected" && x.source !== "imported");
     } else {
       l = l.filter((x) => x.status === tab);
     }
@@ -168,7 +169,7 @@ export default function InboxPage() {
       clearDraftRecovery(item.id);
       await qs.reload(true);
       void refreshMetrics(true);
-      toast("已恢复到待解答，可在「待阅」中查看", "ok");
+      toast(t("已恢复到待回答", "已恢复到待阅"), "ok");
     } catch (e) {
       toast(e instanceof Error ? e.message : "恢复失败", "err");
     } finally {
@@ -187,30 +188,24 @@ export default function InboxPage() {
     }
   }
 
+  React.useEffect(() => setPage(0), [kw, tab, domain, sort]);
+  const pages = Math.max(1, Math.ceil(list.length / 5));
+  const currentPage = Math.min(page, pages - 1);
+  const todo = all.filter(q => ["inbox", "researching", "pending_review"].includes(q.status)).length;
+  const tabs = [["todo", t("全部待办", "全部奏事")], ["inbox", t("待回答", "待阅")], ["researching", t("生成中", "拟奏中")], ["pending_review", t("待定稿", "待批")]];
   const syncing = starting || syncJob?.state === "running";
 
   return (
     <main className="page">
       <header className="page-head">
         <div>
-          <h1 className="page-title">
-            问题收件箱 <small>{all.length} QUESTIONS</small>
-          </h1>
-          <p className="page-sub">邀请、主动发现和手动导入的问题都在这里。手动导入置顶。</p>
+          <h1 className="page-title">{t("问题收件箱", "奏章房")}</h1>
+          <p className="page-sub">{t(`${todo} 道待办`, `通政司收呈，现有 ${todo} 件奏事待办。`)}</p>
         </div>
         <div className="page-actions">
-          <ImportQuestions onImported={() => { setTab("todo"); setDomain("all"); setKw(""); void qs.reload(true); }} />
-          <button className="btn btn-primary" onClick={() => void findQuestions()} disabled={syncing}>
-            <IconSearch size={14} /> 主动找题
-          </button>
-          {canSync && <>
-          <button className="btn" onClick={() => void syncNow(false)} disabled={syncing}>
-            <IconRefresh size={14} /> 立即同步
-          </button>
-          <button className="btn" onClick={() => void syncNow(true)} disabled={syncing}>
-            <IconRefresh size={14} /> 同步近 3 天
-          </button>
-          </>}
+          <ImportQuestions onImported={() => { setTab("todo"); setDomain("all"); setKw(""); setPage(0); void qs.reload(true); }} />
+          <button className="btn btn-primary" onClick={findQuestions} disabled={syncing}><IconSearch size={14} /> {t("主动找题", "访求新题")}</button>
+          <button className="btn" onClick={() => setMore(true)}>更多 ▾</button>
         </div>
       </header>
 
@@ -229,130 +224,36 @@ export default function InboxPage() {
         </p>
       ) : null}
 
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 14,
-          flexWrap: "wrap",
-          marginBottom: 16,
-        }}
-      >
-        <div style={{ display: "flex", gap: 2, flexWrap: "wrap" }}>
-          {TABS.map((t) => {
-            const n =
-              t.key === "todo"
-                ? all.filter((x) => ["inbox", "researching", "pending_review"].includes(x.status))
-                    .length
-                : all.filter((x) => x.status === t.key).length;
-            return (
-              <button
-                key={t.key}
-                className="btn btn-sm"
-                onClick={() => setTab(t.key)}
-                style={{
-                  borderColor: tab === t.key ? "var(--ink-3)" : "transparent",
-                  background: tab === t.key ? "var(--paper-raised)" : "transparent",
-                  color: tab === t.key ? "var(--ink)" : "var(--ink-3)",
-                }}
-              >
-                {t.label}
-                <span className="mono" style={{ color: "var(--ink-4)" }}>
-                  {n}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="inbox-filters">
-          <select className="select" aria-label="排序依据" value={sort} onChange={(event) => setSort(event.target.value)}>
-            <option value="fit">按契合度</option>
-            <option value="opportunity">按答题分</option>
-          </select>
-          <div style={{ position: "relative" }}>
-            <span
-              style={{
-                position: "absolute",
-                left: 8,
-                top: 7,
-                color: "var(--ink-4)",
-                pointerEvents: "none",
-              }}
-            >
-              <IconSearch size={14} />
-            </span>
-            <input
-              className="input"
-              style={{ width: 210, paddingLeft: 28, paddingTop: 6, paddingBottom: 6 }}
-              placeholder="搜标题、标签"
-              value={kw}
-              onChange={(e) => setKw(e.target.value)}
-            />
-          </div>
-          <button className="btn" disabled={refreshingMetrics} onClick={() => void refreshMetrics(false)}>
-            <IconRefresh size={14} /> {refreshingMetrics ? "正在补齐机会数据" : "刷新机会数据"}
-          </button>
-        </div>
+      <div className="view-tabs">
+        {tabs.map(([key, label]) => <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{label} <small>{key === "todo" ? todo : all.filter(q => q.status === key).length}</small></button>)}
+        <select aria-label="归档筛选" value={["answered","dismissed"].includes(tab) ? tab : ""} onChange={e => setTab(e.target.value || "todo")}>
+          <option value="">{t("归档", "入档")}</option><option value="answered">已回答</option><option value="dismissed">已弃用</option>
+        </select>
+        {tab === "selected" && <button aria-pressed="true" onClick={() => setTab("todo")}>重点队列 ×</button>}
       </div>
-
-      {domains.length > 0 && (
-        <div style={{ display: "flex", gap: 7, flexWrap: "wrap", marginBottom: 20 }}>
-          <button
-            className={`chip${domain === "all" ? " blue" : ""}`}
-            onClick={() => setDomain("all")}
-            style={{ cursor: "pointer" }}
-          >
-            全部领域
-          </button>
-          {domains.map((d) => (
-            <button
-              key={d.domain}
-              className={`chip${domain === d.domain ? " blue" : ""}`}
-              onClick={() => setDomain(d.domain)}
-              style={{ cursor: "pointer" }}
-            >
-              {d.domain || "未分类"}
-              <span className="mono" style={{ opacity: 0.55 }}>
-                {d.count}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      <details className="creator-help">
-        <summary>怎么看答题分和缺口值</summary>
-        <p>答题分综合浏览、关注、回答数和问题新鲜度。浏览或关注越多、回答越少、问题越新，分数通常越高。缺少提问时间时按发布 180 天估算。</p>
-        <p>缺口值是浏览数除以回答数，反映有多少浏览对应一条回答。可以结合领域契合度一起筛题。</p>
-        <p>打开收件箱或同步知乎通知时，会按原题链接自动补齐缺失数据。也可以手动刷新已有数据。</p>
-      </details>
-      <SectionTitle count={list.length} right={<span className="dim">导入置顶 · 按状态与{sort === "opportunity" ? "答题分" : "契合度"}排序</span>}>
-        清单
-      </SectionTitle>
-
-      {list.length === 0 ? (
-        <Empty glyph="无">
-          这个筛选下没有内容。可以换个标签、主动找题或导入知乎问题。
-        </Empty>
-      ) : (
-        <div className="memorial-list">
-          {list.map((item) => (
-            <MemorialRow
-              key={item.id}
-              q={item}
-              onDismiss={setConfirmDismiss}
-              onRestore={restore}
-              restoreDisabled={restoring}
-              showOpportunity={!["answered", "dismissed"].includes(item.status)}
-            />
-          ))}
-        </div>
-      )}
-
+      <div className="list-tools">
+        <input className="input" aria-label="搜索标题、标签" placeholder={t("搜标题、标签", "搜奏题、标签")} value={kw} onChange={e => setKw(e.target.value)} />
+        <div className="inline-tools"><select className="select" aria-label="筛选领域" value={domain} onChange={e => setDomain(e.target.value)}>
+          <option value="all">全部领域</option>{domains.map(d => <option key={d.domain} value={d.domain}>{d.domain || "未分类"}</option>)}
+        </select><select className="select" aria-label="排序依据" value={sort} onChange={e => setSort(e.target.value)}><option value="fit">按契合度</option><option value="opportunity">按答题分</option></select></div>
+      </div>
+      {qs.error && <p role="alert">{qs.error} <button className="btn" onClick={() => void reload()}>重试</button></p>}
+      {list.length ? <div className="surface question-list">
+        <div className="question-row question-columns"><span>{t("问题","奏题")}</span><span>{sort === "fit" ? "契合度" : "答题分"}</span><span>{t("状态","办理进度")}</span><span /></div>
+        {list.slice(currentPage * 5, currentPage * 5 + 5).map(item => <MemorialRow key={item.id} q={item} sort={sort} onDismiss={setConfirmDismiss} onRestore={restore} restoreDisabled={restoring} />)}
+      </div> : <Empty glyph="问">{qs.loading ? "正在读取问题…" : "没有符合条件的问题。可以调整筛选、找题或导入问题。"}</Empty>}
+      <div className="list-tools"><small className="dim">{t("手动导入置顶", "亲自收录的奏章置顶")} · 共 {list.length} 条</small>
+        {pages > 1 && <div className="inline-tools"><button className="btn btn-sm" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>上一页</button><span>{currentPage + 1} / {pages}</span><button className="btn btn-sm" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>下一页</button></div>}
+      </div>
+      <details className="creator-help"><summary>评分说明</summary><p>契合度衡量问题与领域画像的匹配程度。答题分综合浏览、关注、回答数和问题新鲜度。缺口值为每条回答对应的浏览量。</p></details>
+      {more && <Modal title="收件箱操作" onClose={() => setMore(false)}><div className="action-list">
+        {canSync && <><button className="btn" disabled={syncing} onClick={() => { setMore(false); void syncNow(); }}>立即同步</button>
+        <button className="btn" disabled={syncing} onClick={() => { setMore(false); void syncNow(true); }}>同步近 3 天</button></>}
+        <button className="btn" disabled={refreshingMetrics} onClick={() => { setMore(false); void refreshMetrics(false); }}>刷新机会数据</button>
+        <button className="btn" onClick={() => { setMore(false); setTab("selected"); }}>查看重点队列</button></div></Modal>}
       {confirmDismiss && (
         <Modal
-          title="弃用这件奏章？"
+          title={t("弃用这个问题？", "撤下这份奏章？")}
           sub={`「${confirmDismiss.title}」`}
           onClose={() => setConfirmDismiss(null)}
         >
@@ -373,4 +274,8 @@ export default function InboxPage() {
     </div>
     </main>
   );
+}
+
+export default function InboxPage() {
+  return <React.Suspense fallback={null}><Inbox /></React.Suspense>;
 }

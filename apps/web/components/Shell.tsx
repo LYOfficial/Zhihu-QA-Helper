@@ -12,7 +12,7 @@ import {
 } from "@/lib/api";
 import { api } from "@/lib/api";
 import { useLoad } from "@/lib/hooks";
-import { getTheme, saveTheme, type Theme } from "@/lib/theme";
+import { getTheme, saveTheme, paperPages, ThemeContext, type Theme } from "@/lib/theme";
 import type { Health, Session, Settings, StatsOverview } from "@/lib/types";
 import LoginScreen from "./LoginScreen";
 import Onboarding from "./Onboarding";
@@ -307,14 +307,16 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
   return (
     <DesktopFrame>
+    <ThemeContext.Provider value={theme}>
     <div className="app">
       <aside className="side">
         <div className="side-scroll">
           {GROUPS.map((g) => (
             <div className="side-group" key={g.label}>
-              <div className="side-group-label">{g.label}</div>
+              <div className="side-group-label">{paperTheme ? (g.label === "工作台" ? "御前" : "典务") : g.label}</div>
               {g.items.map((it) => {
                 const Icon = it.icon;
+                const label = paperTheme ? paperPages[it.label] : it.label;
                 const n =
                   it.badge === "pending" ? pending : it.badge === "inbox" ? inbox : 0;
                 return (
@@ -322,12 +324,12 @@ export default function Shell({ children }: { children: React.ReactNode }) {
                     key={it.href}
                     href={it.href}
                     className="side-item"
-                    aria-label={it.label}
-                    title={it.label}
+                    aria-label={label}
+                    title={label}
                     data-active={active(it.href)}
                   >
                     <Icon size={16} />
-                    <span>{it.label}</span>
+                    <span>{label}</span>
                     {n > 0 && <span className="badge">{n}</span>}
                   </Link>
                 );
@@ -348,9 +350,9 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             </span>
             <span className="acct-meta">
               <span className="acct-name">{user?.name || "已登录"}</span>
-              <span className="acct-state" data-on={true}>
+              <span className="acct-state" data-on={!!(session.data?.canSyncNotifications && settings.data?.autoSync)}>
                 <i />
-                值守中 · 每日 {settings.data?.cronTimes.length ?? 3} 次
+                {session.data?.canSyncNotifications && settings.data?.autoSync ? (paperTheme ? "值守中" : "自动同步中") : "定时同步已关闭"}
               </span>
             </span>
           </Link>
@@ -360,7 +362,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             title={paperTheme ? "切换到现代主题" : "切换到纸质主题"}
           >
             <span className="theme-swatch" data-theme={theme} />
-            <span>{paperTheme ? "纸质主题" : "现代主题"}</span>
+            <span>{paperTheme ? "古典纸质" : "知乎现代"}</span>
             <span className="theme-toggle-arrow">切换</span>
           </button>
         </div>
@@ -379,7 +381,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             智能体
           </span>
           <span className="sep" />
-          <span>{pending > 0 ? `${pending} 件待批` : "案头已清"}</span>
+          <span>{pending > 0 ? `${pending} 篇${paperTheme ? "候批" : "待定稿"}` : (paperTheme ? "案头已清" : "没有待定稿的回答")}</span>
           <span className="sep" />
           <span>v{health.data?.version ?? "0.1.2"}</span>
           <span className="grow" />
@@ -397,6 +399,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
       }} />}
       {toastHost}
     </div>
+    </ThemeContext.Provider>
     </DesktopFrame>
   );
 }

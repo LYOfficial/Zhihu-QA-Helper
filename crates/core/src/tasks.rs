@@ -1225,7 +1225,7 @@ pub async fn start_research(state: &crate::state::Shared, question_id: &str, dir
         );
         drop(db);
         match result {
-            Ok(()) => job_end(&state, &job_id, true, "初稿和素材已保存，等待人工批阅").await,
+            Ok(()) => job_end(&state, &job_id, true, "回答草稿和素材已保存，可以打开草稿检查。").await,
             Err(error) => {
                 job_end(
                     &state,

@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import { Empty, IconExternal, IconRefresh, IconSearch, Modal, Spinner } from "@/components/ui";
 import { api, openExternal, toast } from "@/lib/api";
@@ -119,6 +121,7 @@ function AnswerDetail({ answer, onClose }: { answer: CreatorAnswer; onClose: () 
 }
 
 export default function AnswersPage() {
+  const t = useThemeCopy();
   const [input, setInput] = React.useState("");
   const [keyword, setKeyword] = React.useState("");
   const [page, setPage] = React.useState(0);
@@ -182,7 +185,7 @@ export default function AnswersPage() {
     <main className="page">
       <header className="page-head">
         <div>
-          <h1 className="page-title">历史作答</h1>
+          <h1 className="page-title">{t("历史作答", "批答存档")}</h1>
           <p className="page-sub">{list.data?.syncedAt ? `上次同步 ${dateTime.format(new Date(list.data.syncedAt))}` : "查看知乎作答和互动数据"}</p>
         </div>
         {canSync && <div className="page-actions">

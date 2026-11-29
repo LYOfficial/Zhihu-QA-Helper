@@ -974,7 +974,7 @@ async fn reset_draft(State(st): State<Shared>, Path(qid): Path<String>) -> R {
         params![qid],
     )?;
     if changed == 0 {
-        return Err(anyhow::anyhow!("只有已结束拟稿、等待批阅的问题可以清空稿件。").into());
+        return Err(anyhow::anyhow!("只有已生成草稿、等待定稿的问题可以清空稿件。").into());
     }
     tx.execute("DELETE FROM drafts WHERE question_id=?1", params![qid])?;
     tx.execute("DELETE FROM author_directions WHERE question_id=?1", params![qid])?;

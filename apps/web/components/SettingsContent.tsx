@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import {
   IconCheck,
@@ -131,6 +133,7 @@ export function WritingModePicker({ value, onChange, disabled }: { value: Writin
 }
 
 export default function SettingsContent({ embeddedModel = false }: { embeddedModel?: boolean }) {
+  const t = useThemeCopy();
   const se = useLoad<Settings>(() => api.get("/api/settings"));
   const mo = useLoad<ModelConfig>(() => api.get("/api/model"));
   const ss = useLoad<Session>(() => api.get("/api/session"));
@@ -312,7 +315,7 @@ export default function SettingsContent({ embeddedModel = false }: { embeddedMod
       {!embeddedModel && <header className="page-head">
         <div>
           <h1 className="page-title">
-            设置 <small>SETUP</small>
+            {t("设置", "御案设置")}
           </h1>
           <p className="page-sub">先配置拟稿模式和服务。其他参数按需展开，配置保存在本机。</p>
         </div>
@@ -335,7 +338,7 @@ export default function SettingsContent({ embeddedModel = false }: { embeddedMod
           <SectionTitle>服务与偏好</SectionTitle>
           <div className="setting-line"><div><strong>大模型</strong><small>{model.model || "还未选择模型"} · 用于画像、查证和拟稿</small></div><button className="btn" onClick={() => setDialog("model")}>配置大模型</button></div>
           <div className="setting-line"><div><strong>知乎开放平台</strong><small>{openStatus.data?.enabled ? "已启用" : "可选"} · 使用自己的搜索额度，不配置也可继续</small></div><button className="btn" onClick={() => setDialog("zhihu")}>配置 Access Secret</button></div>
-          <div className="setting-line"><div><strong>值守与拟稿</strong><small>{ss.data?.canSyncNotifications && settings.autoSync ? `每天 ${settings.cronTimes.length} 个同步时段` : "定时同步已关闭"} · 篇幅、配图和核查时间</small></div><button className="btn" onClick={() => setDialog("schedule")}>调整偏好</button></div>
+          <div className="setting-line"><div><strong>{t("同步与草稿偏好", "值守与拟稿")}</strong><small>{ss.data?.canSyncNotifications && settings.autoSync ? `每天 ${settings.cronTimes.length} 个同步时段` : "定时同步已关闭"} · 篇幅、配图和核查时间</small></div><button className="btn" onClick={() => setDialog("schedule")}>调整偏好</button></div>
         </section>
         <section className="settings-group">
           {/* 账号 */}
@@ -609,7 +612,7 @@ export default function SettingsContent({ embeddedModel = false }: { embeddedMod
 
         </SettingsForm>}
 
-        {dialog === "schedule" && <Modal title="值守与拟稿偏好" width={660} onClose={() => setDialog(null)}>
+        {dialog === "schedule" && <Modal title={t("同步与草稿偏好", "值守与拟稿偏好")} width={660} onClose={() => setDialog(null)}>
 
           <div className="field">
             <label>自动登录时间</label>
@@ -726,7 +729,7 @@ export default function SettingsContent({ embeddedModel = false }: { embeddedMod
           <div className="switch">
             <div>
               <div className="switch-label">关闭窗口时最小化到托盘</div>
-              <div className="switch-desc">保持后台值守，右键托盘图标可退出</div>
+              <div className="switch-desc">{t("保持后台运行，右键托盘图标可退出", "保持后台值守，右键托盘图标可退出")}</div>
             </div>
             <Toggle
               on={settings.minimizeToTray}

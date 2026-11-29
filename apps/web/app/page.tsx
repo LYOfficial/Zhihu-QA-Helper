@@ -1,26 +1,26 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
-import MemorialRow from "@/components/MemorialRow";
+import Link from "next/link";
 import ImportQuestions from "@/components/ImportQuestions";
 import {
-  Empty,
   IconArrowRight,
   IconRefresh,
-  IconSpark,
+  IconQuill,
   SectionTitle,
-  today,
+  relTime,
 } from "@/components/ui";
 import { api, toast } from "@/lib/api";
 import { useLoad } from "@/lib/hooks";
 import type {
   DomainCount,
+  Draft,
   EventItem,
   Question,
   Session,
   Settings,
-  StatsOverview,
   Job,
 } from "@/lib/types";
 
@@ -42,21 +42,25 @@ function slotStates(times: string[], lastSyncAt: string | null) {
 }
 
 export default function DeskHome() {
-  const router = useRouter();
+  const t = useThemeCopy();
   const q = useLoad<{ questions: Question[]; domains: DomainCount[] }>(() =>
     api.get("/api/questions")
   );
   const ev = useLoad<{ events: EventItem[] }>(() => api.get("/api/events"));
-  const st = useLoad<StatsOverview>(() => api.get("/api/stats/overview"));
   const se = useLoad<Settings>(() => api.get("/api/settings"));
   const ss = useLoad<Session>(() => api.get("/api/session"));
   const [syncJob, setSyncJob] = React.useState<Job | null>(null);
 
   const all = q.data?.questions ?? [];
-  const pending = all.filter((x) => x.status === "pending_review" && x.source !== "imported");
+  const pending = all.filter((x) => x.status === "pending_review");
   const researching = all.filter((x) => x.status === "researching");
   const queue = all.filter((x) => x.status === "inbox" && x.bucket === "selected" && x.source !== "imported");
-  const imported = all.filter((x) => x.source === "imported");
+  const available = all.filter((x) => x.status === "inbox");
+  const imported = available.filter((x) => x.source === "imported");
+  const first = pending[0];
+
+  const featured = useLoad<Draft | null>(() => first ? api.get(`/api/drafts/${encodeURIComponent(first.id)}`) : Promise.resolve(null), [first?.id]);
+  const unchecked = first && featured.data?.questionId === first.id ? featured.data.doubts.filter(d => d.status === "open" || d.status === "unverified").length : null;
 
   const slots = slotStates(se.data?.cronTimes ?? ["07:00", "15:00", "20:00"], ss.data?.lastSyncAt ?? null);
 
@@ -70,7 +74,6 @@ export default function DeskHome() {
           window.clearInterval(timer);
           q.reload(true);
           ev.reload(true);
-          st.reload(true);
           toast(job.state === "done" ? job.message || "同步完成" : `同步失败：${job.message}`, job.state === "done" ? "ok" : "err");
         }
       } catch {
@@ -91,32 +94,19 @@ export default function DeskHome() {
     }
   }
 
+  const scheduled = ss.data?.canSyncNotifications && se.data?.autoSync;
+  const nextSlot = slots.find((slot) => slot.state === "live")?.time ?? slots[0]?.time;
+
   return (
     <main className="page">
       <header className="page-head">
-        <div>
-          <h1 className="page-title">
-            {pending.length > 0 ? `今日待批 ${pending.length} 件` : "今日无待批"}
-            <small>ON THE DESK</small>
-          </h1>
-          <p className="page-sub">
-            {ss.data?.user
-              ? `${ss.data.user.name} · ${ss.data.user.headline || "知乎答主"}`
-              : "尚未登录知乎账号"}
-            {researching.length > 0 && ` · ${researching.length} 件智能体正在拟稿`}
-          </p>
+        <div><h1 className="page-title">{t("概览", "御案总览")}</h1>
+          <p className="page-sub">{q.loading ? "正在读取草稿…" : first
+            ? t(`有 ${pending.length} 篇回答草稿等你定稿。`, `翰林院呈稿 ${pending.length} 篇，候御前批阅。`)
+            : t("目前没有待定稿的回答。", "暂无候批奏稿。")}</p>
         </div>
-        <div className="page-actions">
-          <ImportQuestions onImported={() => { void q.reload(true); void st.reload(true); }} />
-          {ss.data?.canSyncNotifications && <button className="btn" onClick={() => void syncNow()} disabled={syncJob?.state === "running"}>
-            <IconRefresh size={14} /> 同步通知
-          </button>}
-          <button className="btn btn-primary" onClick={() => router.push("/desk")}>
-            开始批阅 <IconArrowRight size={14} />
-          </button>
-        </div>
+        <ImportQuestions onImported={() => void q.reload(true)} />
       </header>
-
       {syncJob && (
         <div className="sync-progress" role="status" aria-live="polite">
           <div className="sync-progress-head"><span>{syncJob.state === "failed" ? "同步失败" : syncJob.state === "done" ? "同步完成" : syncJob.stage}</span><span>{Math.round(syncJob.progress * 100)}%</span></div>
@@ -125,221 +115,46 @@ export default function DeskHome() {
         </div>
       )}
 
-      <div className="page-body">
 
-      <div className="ledger">
-        <div className="ledger-cell accent">
-          <div className="ledger-label">待人工批阅</div>
-          <div className="ledger-value">{st.data?.pendingReview ?? pending.length}</div>
-          <div className="ledger-hint">素材已备齐，等你落笔</div>
-        </div>
-        <div className="ledger-cell">
-          <div className="ledger-label">待阅奏章</div>
-          <div className="ledger-value">{st.data?.inbox ?? 0}</div>
-          <div className="ledger-hint">未进入重点队列</div>
-        </div>
-        <div className="ledger-cell">
-          <div className="ledger-label">累计已回答</div>
-          <div className="ledger-value">
-            {st.data?.answered ?? 0}
-            <em>件</em>
+      <div className="page-body flows">
+        {q.error && <p role="alert">{q.error} <button className="btn" onClick={() => void q.reload()}>重试</button></p>}
+        <section className="featured-draft">
+          <div className="feature-copy">
+            <div className="feature-label"><IconQuill size={16} /> {first ? t("下一篇回答草稿", "翰林院呈稿") : t("待选问题", "新呈奏章")}</div>
+            <h2>{first ? first.title : t("从收件箱选一道想回答的问题", "进奏章房，选一件拟答的奏章")}</h2>
+            {first && <p className="dim">{[first.domain, `${first.wordCount.toLocaleString()} 字`, unchecked === null ? null : `${unchecked} 处待核实`].filter(Boolean).join(" · ")}</p>}
+            <Link className="btn btn-primary" href={first ? `/desk?id=${encodeURIComponent(first.id)}` : "/inbox"}>{first ? t("查看草稿", "开卷批阅") : t("打开收件箱", "进奏章房")} <IconArrowRight size={15} /></Link>
           </div>
-          <div className="ledger-hint">近 30 天 {st.data?.answers30d ?? 0} 件</div>
-        </div>
-        <div className="ledger-cell">
-          <div className="ledger-label">平均契合度</div>
-          <div className="ledger-value">{((st.data?.avgFit ?? 0) * 100).toFixed(0)}</div>
-          <div className="ledger-hint">低于 60 建议直接弃用</div>
-        </div>
-        <div className="ledger-cell">
-          <div className="ledger-label">估算省下</div>
-          <div className="ledger-value">
-            {((st.data?.savedMinutes ?? 0) / 60).toFixed(1)}
-            <em>小时</em>
-          </div>
-          <div className="ledger-hint">按每稿 25 分钟计</div>
-        </div>
+          <img className="paper-folio" src="/folio.svg" alt="" width={122} height={84} />
+        </section>
+        {pending.length > 1 && <section>
+          <SectionTitle right={<Link href="/inbox?view=pending_review">{t("全部草稿", "全部奏稿")} →</Link>}>{t("其他回答草稿", "其余待批奏稿")}</SectionTitle>
+          <div className="surface">{pending.slice(1, 4).map(item =>
+            <Link key={item.id} className="reading-row" href={`/desk?id=${encodeURIComponent(item.id)}`}>
+              <IconQuill size={18} /><div className="row-copy"><strong>{item.title}</strong><small>{[item.domain, `${item.wordCount} 字`].filter(Boolean).join(" · ")}</small></div><span>›</span>
+            </Link>)}</div>
+        </section>}
+        <section>
+          <SectionTitle right={<Link href="/inbox">{t("打开收件箱", "进奏章房")} →</Link>}>{t("待选问题", "新呈奏章")}</SectionTitle>
+          <div className="surface reading-row"><div className="row-copy"><strong>{available.length} {t("道待回答", "件待阅")}</strong>
+            <small>{imported.length} {t("道手动导入", "件亲自收录")}{researching.length > 0 && ` · ${researching.length} 篇正在生成草稿`}</small></div>
+            <Link className="text-action" href="/inbox?view=selected">{t("查看重点队列", "查看优先奏章")} ({queue.length}) ›</Link></div>
+        </section>
+        <details className="disclosure"><summary>{t("同步与近期动态", "值守与呈报记录")} <span>{scheduled && nextSlot ? `下次同步 ${nextSlot}` : "定时同步已关闭"}</span></summary>
+          {ss.data?.canSyncNotifications && <div className="inline-tools"><span>{scheduled ? se.data?.cronTimes.join(" · ") : "手动同步"}</span><button className="btn" disabled={syncJob?.state === "running"} onClick={syncNow}><IconRefresh size={14} /> 同步通知</button></div>}
+          {(ev.data?.events ?? []).slice(0, 7).map(event => {
+            const draftReady = event.kind === "job" && [
+              "初稿和素材已保存，等待人工批阅",
+              "回答草稿和素材已保存，可以打开草稿检查。",
+            ].includes(event.detail);
+            const detail = draftReady ? t("回答草稿和素材已保存，可以打开草稿检查。", "奏稿与考据已备，候御前批阅。") : event.detail;
+            return <div className="activity-line" key={event.id}>
+              <strong>{event.title}</strong><small>{detail} · {relTime(event.createdAt)}</small>
+            </div>;
+          })}
+          {ev.data && !ev.data.events.length && <p className="dim">暂无动态。</p>}
+        </details>
       </div>
-
-      <div className="split">
-        <div>
-          {imported.length > 0 && <div style={{ marginBottom: 24 }}>
-            <SectionTitle count={imported.length} right={<button className="btn btn-sm" onClick={() => router.push("/inbox")}>查看收件箱 →</button>}>
-              置顶 · 导入问题
-            </SectionTitle>
-            <div className="memorial-list">{imported.slice(0, 5).map((item) => <MemorialRow key={item.id} q={item} compact />)}</div>
-          </div>}
-          <SectionTitle
-            count={pending.length}
-            right={
-              <button className="btn-ghost btn btn-sm" onClick={() => router.push("/desk")}>
-                全部批阅 →
-              </button>
-            }
-          >
-            待批奏章
-          </SectionTitle>
-
-          {pending.length === 0 && (
-            <Empty glyph="空">
-              目前没有待批阅的稿子。可以在「奏章」里挑一个感兴趣的问题，
-              打开写作台，填写答题思路或生成初稿。
-            </Empty>
-          )}
-
-          <div className="memorial-list" style={{ borderTop: pending.length ? undefined : "none" }}>
-            {pending.slice(0, 6).map((item) => (
-              <MemorialRow key={item.id} q={item} />
-            ))}
-          </div>
-
-          {queue.length > 0 && (
-            <>
-              <div className="mt-24">
-                <SectionTitle
-                  count={queue.length}
-                  right={<span className="dim">按契合度排序 · 未启动</span>}
-                >
-                  重点队列
-                </SectionTitle>
-              </div>
-              <div className="memorial-list">
-                {queue.slice(0, 5).map((item) => (
-                  <MemorialRow key={item.id} q={item} compact />
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-
-        <aside>
-          {ss.data?.canSyncNotifications && <>
-          <SectionTitle right="每日 3 次">值守时刻</SectionTitle>
-          <div className="timeline">
-            {slots.map((s) => (
-              <div key={s.time} className="tl-item" data-state={s.state}>
-                <div className="tl-time">{s.time}</div>
-                <div className="tl-title">
-                  {s.state === "done" ? "已同步" : s.state === "live" ? "下一次同步" : "未执行"}
-                </div>
-                <div className="tl-desc">
-                  {s.state === "done"
-                    ? "抓取邀请与推荐，归入领域文件夹"
-                    : s.state === "live"
-                      ? "到点拉取知乎通知"
-                      : "本次未触发（软件可能未运行）"}
-                </div>
-              </div>
-            ))}
-          </div>
-          </>}
-
-          <div className="divider" />
-
-          <SectionTitle count={ev.data?.events.length} right={<span className="dim">最近</span>}>
-            近期动态
-          </SectionTitle>
-          <div>
-            {(ev.data?.events ?? []).slice(0, 7).map((e) => (
-              <div
-                key={e.id}
-                style={{
-                  padding: "9px 0",
-                  borderBottom: "1px dotted var(--rule-2)",
-                  display: "flex",
-                  gap: 10,
-                }}
-              >
-                <span
-                  style={{
-                    width: 3,
-                    flexShrink: 0,
-                    background:
-                      e.kind === "verify" || e.kind === "research"
-                        ? "var(--cinnabar)"
-                        : "var(--rule-2)",
-                    opacity: 0.7,
-                  }}
-                />
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, color: "var(--ink)" }}>{e.title}</div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      color: "var(--ink-3)",
-                      lineHeight: 1.6,
-                      marginTop: 2,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      display: "-webkit-box",
-                      WebkitLineClamp: 2,
-                      WebkitBoxOrient: "vertical",
-                    }}
-                  >
-                    {e.detail}
-                  </div>
-                </div>
-              </div>
-            ))}
-            {(ev.data?.events ?? []).length === 0 && (
-              <p className="dim" style={{ fontSize: 12, padding: "10px 0" }}>
-                还没有动态。完成一次同步或拟稿后，这里会留下记录。
-              </p>
-            )}
-          </div>
-
-          <div className="divider" />
-
-          <SectionTitle count={q.data?.domains.length}>领域分布</SectionTitle>
-          <div style={{ marginBottom: 4 }}>
-            {(q.data?.domains ?? []).slice(0, 5).map((d) => {
-              const maxD = Math.max(1, ...(q.data?.domains ?? []).map((x) => x.count));
-              return (
-                <div
-                  key={d.domain}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "82px 1fr 22px",
-                    gap: 8,
-                    alignItems: "center",
-                    padding: "5px 0",
-                  }}
-                >
-                  <span style={{ fontSize: 11.5, color: "var(--ink-2)" }}>
-                    {d.domain || "未分类"}
-                  </span>
-                  <div className="bar blue">
-                    <i style={{ width: `${(d.count / maxD) * 100}%` }} />
-                  </div>
-                  <span className="mono right" style={{ fontSize: 11, color: "var(--ink-4)" }}>
-                    {d.count}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="divider" />
-
-          <div
-            style={{
-              border: "1px solid var(--rule)",
-              padding: "14px 15px",
-              background: "linear-gradient(160deg, var(--paper-raised), transparent)",
-            }}
-          >
-            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
-              <IconSpark size={14} />
-              <span style={{ fontSize: 12, letterSpacing: "0.08em" }}>本机规矩</span>
-            </div>
-            <p style={{ fontSize: 11.5, color: "var(--ink-3)", lineHeight: 1.75 }}>
-              AI 只负责把材料摆到案头，落笔永远是你。每篇稿子都保留核查记录与来源，
-              引用可以追到原文。
-            </p>
-          </div>
-        </aside>
-      </div>
-    </div>
     </main>
   );
 }

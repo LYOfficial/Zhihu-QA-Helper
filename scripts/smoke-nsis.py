@@ -85,9 +85,13 @@ def test_nsis(extracted, screenshots, live_search, live_sources):
                         return next((page for context in browser.contexts for page in context.pages if page.url.startswith(BASE)), None)
                     page = smoke.wait_for(attached_page, 12)
                     page.goto(BASE + "/desk/?id=test")
+                    page.get_by_role("article").get_by_text(smoke.MANUAL_DRAFT, exact=True).wait_for()
+                    page.get_by_role("button", name="编辑", exact=True).click()
                     editor = page.get_by_role("textbox", name="回答正文")
                     editor.wait_for()
                     smoke.wait_for(lambda: editor.input_value() == smoke.MANUAL_DRAFT)
+                    page.get_by_role("button", name="资料与核查").click()
+                    page.locator(".desk-side .view-tabs button").filter(has_text="配图").click()
                     if live_sources:
                         page.get_by_role("button", name="从来源提图", exact=True).click()
                         page.get_by_role("status").filter(has_text="正文未改动").wait_for(timeout=35_000)

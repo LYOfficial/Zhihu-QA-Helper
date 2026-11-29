@@ -1,10 +1,12 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import {
   Empty,
   IconSpark,
-  IconTrash,
+  Modal,
   IconX,
   SectionTitle,
   Spinner,
@@ -43,7 +45,15 @@ export default function ProfilePage() {
   const [analyzing, setAnalyzing] = React.useState(false);
   const [job, setJob] = React.useState<Job | null>(null);
   const jobIdRef = React.useRef<string | null>(null);
-  const [kwEdit, setKwEdit] = React.useState<string | null>(null);
+  const t = useThemeCopy();
+  const [tab, setTab] = React.useState("domains");
+  const [editSummary, setEditSummary] = React.useState(false);
+  const [termEditor, setTermEditor] = React.useState<ProfileTerm | null>(null);
+  const [keywords, setKeywords] = React.useState("");
+  function editTerm(term: ProfileTerm) {
+    setTermEditor({ ...term });
+    setKeywords(term.keywords.join("、"));
+  }
 
   React.useEffect(() => {
     if (p.data) {
@@ -91,30 +101,12 @@ export default function ProfilePage() {
     };
   }, [analyzing, p.data?.status, p.reload]);
 
-  function patch(id: string, next: Partial<ProfileTerm>) {
-    setTerms((t) => t.map((x) => (x.id === id ? { ...x, ...next } : x)));
+  function applyTerm() {
+    if (!termEditor?.label.trim()) return;
+    const next = { ...termEditor, label: termEditor.label.trim(), keywords: keywords.split(/[、,，\s]+/).filter(Boolean) };
+    setTerms(items => items.some(item => item.id === next.id) ? items.map(item => item.id === next.id ? next : item) : [...items, next]);
     setDirty(true);
-  }
-
-  function remove(id: string) {
-    setTerms((t) => t.filter((x) => x.id !== id));
-    setDirty(true);
-  }
-
-  function add(kind: ProfileTerm["kind"]) {
-    setTerms((t) => [
-      ...t,
-      {
-        id: `new_${Date.now()}`,
-        kind,
-        label: "新词条",
-        weight: 0.5,
-        keywords: [],
-        locked: false,
-        note: "",
-      },
-    ]);
-    setDirty(true);
+    setTermEditor(null);
   }
 
   async function save() {
@@ -153,7 +145,7 @@ export default function ProfilePage() {
       <header className="page-head">
         <div>
           <h1 className="page-title">
-            你擅长什么 <small>CAPABILITY MAP</small>
+            {t("领域画像", "专长册")}
           </h1>
           <p className="page-sub">
             {status === "ready"
@@ -164,11 +156,8 @@ export default function ProfilePage() {
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn" onClick={analyze} disabled={busy}>
-            <IconSpark size={14} /> 重新分析
-          </button>
-          <button className="btn btn-primary" onClick={save} disabled={!dirty || busy}>
-            {busy ? <Spinner /> : null} 保存修改
+          <button className="btn" onClick={analyze} disabled={busy || dirty}>
+            <IconSpark size={14} /> {t("重新分析","重编此册")}
           </button>
         </div>
       </header>
@@ -201,59 +190,36 @@ export default function ProfilePage() {
         <Empty glyph="画">
           {status === "running"
             ? "画像分析正在后台进行。你可以切换页面，回来后会继续显示实时进度。"
-            : "画像还是空的。点右上角「重新分析」，我会读你最近的回答与文章，归纳出主领域、子领域和可迁移的附属领域。"}
+            : "还没有画像。可以先分析最近的回答与文章，归纳你擅长的领域。"}
         </Empty>
       ) : (
-        <div className="split">
-          <div>
-            <SectionTitle right={<span className="dim">可手动修订</span>}>归纳结论</SectionTitle>
-            <textarea
-              className="textarea summary-quote"
-              style={{
-                background: "transparent",
-                border: "none",
-                borderLeft: "2px solid var(--rule-2)",
-                resize: "vertical",
-                minHeight: 120,
-                paddingLeft: 16,
-                outline: "none",
-              }}
-              value={summary}
-              onChange={(e) => {
-                setSummary(e.target.value);
-                setDirty(true);
-              }}
-            />
-
-            {(p.data?.evidence ?? []).length > 0 && (
-              <div style={{ margin: "6px 0 30px" }}>
-                <SectionTitle>判定依据</SectionTitle>
-                {p.data!.evidence.map((e, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      display: "flex",
-                      gap: 10,
-                      padding: "7px 0",
-                      borderBottom: "1px dotted var(--rule-2)",
-                      fontSize: 12,
-                      color: "var(--ink-2)",
-                      lineHeight: 1.7,
-                    }}
-                  >
-                    <span className="mono" style={{ color: "var(--ink-4)" }}>
-                      {i + 1}
-                    </span>
-                    <span>{e}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {style && (STYLE_ROWS.some(({ key }) => Boolean(style[key])) || Boolean(style.variants?.length) || Boolean(style.guide)) && (
+        <div className="flows">
+          <div className="view-tabs">{[["domains",t("擅长领域","所长")],["style",t("写作风格","行文习惯")],["evidence",t("作品依据","旧作出处")]].map(([key,name]) =>
+            <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{name}</button>)}</div>
+          {tab === "domains" && <>
+            <div className="summary-panel"><SectionTitle right={<button className="text-action" onClick={() => setEditSummary(!editSummary)}>{editSummary ? "收起" : t("编辑结论","修订提要")}</button>}>{t("归纳结论","所长提要")}</SectionTitle>
+              {editSummary ? <textarea className="textarea" aria-label="归纳结论" value={summary} onChange={e => { setSummary(e.target.value); setDirty(true); }} /> : <p>{summary || "暂无归纳结论"}</p>}
+            </div>
+            {GROUPS.map(g => {
+              const rows = terms.filter(term => term.kind === g.key);
+              const labels = { primary: "主修领域", sub: "细分领域", adjacent: "旁及领域" };
+              const label = t(g.label, labels[g.key]);
+              const contents = <><div className="inline-tools group-actions"><span className="dim">{g.hint}</span><button className="text-action" onClick={() => editTerm({ id: crypto.randomUUID(), kind: g.key, label: "", keywords: [], weight: 0.5, note: "", locked: false })}>{t("添加词条","增录词条")} ＋</button></div>
+                <div className="surface">{rows.map(term => <div className="reading-row" key={term.id}>
+                  <div className="row-copy"><strong>{term.label}</strong><small>{term.keywords.join("、") || term.note}</small></div>
+                  <span>权重 {term.weight.toFixed(2)}</span><button className="text-action" onClick={() => editTerm(term)}>编辑 ›</button></div>)}</div></>;
+              return g.key === "primary" ? <section key={g.key}><SectionTitle>{label}</SectionTitle>{contents}</section> :
+                <details className="disclosure" key={g.key}><summary>{label}<span>{rows.length} 个词条</span></summary>{contents}</details>;
+            })}
+            <details className="creator-help"><summary>契合度与关键词说明</summary><p>问题标题和标签与词条关键词匹配，权重决定对契合度的影响。主领域可从 0.9 起，子领域 0.6–0.85，附属领域 0.3–0.6。可补充领域内常用别名或同义词。</p></details>
+          </>}
+          {tab === "evidence" && <section className="surface panel-pad"><SectionTitle>{t("作品依据","旧作出处")}</SectionTitle>
+            {p.data?.evidence.length ? <ol className="evidence-list">{p.data.evidence.map((e,i) => <li key={i}>{e}</li>)}</ol> : <p>暂无作品依据。</p>}</section>}
+          {tab === "style" && !style && <p className="dim">暂无写作风格记录，可通过重新分析补充。</p>}
+            {tab === "style" && style && (
               <div style={{ margin: "6px 0 30px" }}>
                 <SectionTitle right={<span className="dim">按题材参考，不套固定写法</span>}>
-                  文章风格
+                  {t("写作风格", "行文习惯")}
                 </SectionTitle>
                 <div
                   style={{
@@ -355,165 +321,19 @@ export default function ProfilePage() {
               </div>
             )}
 
-            {GROUPS.map((g) => {
-              const list = terms.filter((t) => t.kind === g.key);
-              return (
-                <div className="term-group" key={g.key}>
-                  <SectionTitle
-                    count={list.length}
-                    right={
-                      <button className="btn-ghost btn btn-sm" onClick={() => add(g.key)}>
-                        + 添加
-                      </button>
-                    }
-                  >
-                    {g.label}
-                  </SectionTitle>
-                  <p className="hint" style={{ marginTop: -8, marginBottom: 10 }}>
-                    {g.hint}
-                  </p>
 
-                  {list.length === 0 && (
-                    <p className="dim" style={{ fontSize: 12, padding: "8px 0" }}>
-                      暂无
-                    </p>
-                  )}
-
-                  {list.map((t) => (
-                    <div className="term-row" key={t.id}>
-                      <div>
-                        <input
-                          className="term-label"
-                          value={t.label}
-                          onChange={(e) => patch(t.id, { label: e.target.value })}
-                        />
-                        {t.note && <div className="term-note">{t.note}</div>}
-                        {kwEdit === t.id ? (
-                          <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                            <input
-                              className="input"
-                              style={{ padding: "3px 8px", fontSize: 11.5 }}
-                              defaultValue={t.keywords.join("、")}
-                              autoFocus
-                              onBlur={(e) => {
-                                patch(t.id, {
-                                  keywords: e.target.value
-                                    .split(/[、,，\s]+/)
-                                    .map((s) => s.trim())
-                                    .filter(Boolean),
-                                });
-                                setKwEdit(null);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-                                if (e.key === "Escape") setKwEdit(null);
-                              }}
-                            />
-                          </div>
-                        ) : (
-                          <div className="kw">
-                            {t.keywords.slice(0, 7).map((k) => (
-                              <span key={k}>{k}</span>
-                            ))}
-                            <button
-                              onClick={() => setKwEdit(t.id)}
-                              style={{
-                                fontSize: 10.5,
-                                color: "var(--blue)",
-                                background: "transparent",
-                                padding: "1px 4px",
-                              }}
-                            >
-                              编辑关键词
-                            </button>
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <input
-                          className="range"
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.01}
-                          value={t.weight}
-                          onChange={(e) => patch(t.id, { weight: Number(e.target.value) })}
-                        />
-                        <div className="bar" style={{ marginTop: 5 }}>
-                          <i style={{ width: `${t.weight * 100}%` }} />
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                        <span className="term-weight">{t.weight.toFixed(2)}</span>
-                        <button
-                          className="btn-icon"
-                          title="删除词条"
-                          onClick={() => remove(t.id)}
-                        >
-                          <IconTrash size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              );
-            })}
-          </div>
-
-          <aside>
-            <SectionTitle>契合度怎么用</SectionTitle>
-            <p style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.8 }}>
-              每天同步到的邀请会按标题与标签去匹配这些词条的关键词，
-              算出一个 0–100 的契合度。前 40% 进入重点队列自动拟稿，其余留在奏章库。
-            </p>
-            <div className="divider" />
-            <SectionTitle>调参建议</SectionTitle>
-            <div className="kv">
-              <span>主领域</span>
-              <b>0.9 以上</b>
-            </div>
-            <div className="kv">
-              <span>子领域</span>
-              <b>0.6 – 0.85</b>
-            </div>
-            <div className="kv">
-              <span>附属领域</span>
-              <b>0.3 – 0.6</b>
-            </div>
-            <p className="hint mt-8">
-              权重不是越高越好。附属领域给太高，会把你根本不想答的问题塞进队列。
-            </p>
-
-            <div className="divider" />
-            <SectionTitle>关键词写法</SectionTitle>
-            <p className="hint">
-              写同义词和别名，比如「我的世界、MC、基岩版、Java版」。
-              匹配只看问题标题与标签，所以越贴近真实提问用词越准。
-            </p>
-          </aside>
         </div>
       )}
-
+      {termEditor && <Modal title={terms.some(term => term.id === termEditor.id) ? "编辑词条" : "添加词条"} onClose={() => setTermEditor(null)}>
+        <div className="field"><label htmlFor="term-name">名称</label><input id="term-name" className="input" value={termEditor.label} onChange={e => setTermEditor({ ...termEditor, label:e.target.value })} /></div>
+        <div className="field"><label htmlFor="term-keywords">关键词与别名</label><input id="term-keywords" className="input" value={keywords} onChange={e => setKeywords(e.target.value)} placeholder="用顿号或空格分隔" /></div>
+        {termEditor.note && <p className="hint">{termEditor.note}</p>}
+        <div className="field"><label htmlFor="term-weight">权重 {termEditor.weight.toFixed(2)}</label><input id="term-weight" type="range" min={0.05} max={1} step={0.01} value={termEditor.weight} onChange={e => setTermEditor({ ...termEditor, weight:Number(e.target.value) })} /></div>
+        <div className="inline-tools">{terms.some(term => term.id === termEditor.id) && <button className="btn" onClick={() => { setTerms(items => items.filter(item => item.id !== termEditor.id)); setDirty(true); setTermEditor(null); }}>删除词条</button>}
+        <button className="btn btn-primary" disabled={!termEditor.label.trim()} onClick={applyTerm}>应用修改</button></div>
+      </Modal>}
       {dirty && (
-        <div
-          style={{
-            position: "fixed",
-            left: "50%",
-            bottom: 0,
-            transform: "translateX(-50%)",
-            marginLeft: "calc(var(--rail) / 2)",
-            width: "min(1140px, calc(100vw - var(--rail)))",
-            background: "var(--paper-raised)",
-            borderTop: "1px solid var(--rule-2)",
-            padding: "11px 40px",
-            display: "flex",
-            alignItems: "center",
-            gap: 12,
-            zIndex: 50,
-          }}
-        >
+        <div className="pending-changes">
           <span style={{ fontSize: 12.5, color: "var(--ink-2)" }}>
             有未保存的修改
           </span>

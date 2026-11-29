@@ -32,7 +32,7 @@ export function watchJob(
         }
         if (job.state === "done") {
           clearInterval(timer);
-          toast(kind === "research" ? "初稿已就绪，可以去批阅了" : "任务完成", "ok");
+          toast(kind === "research" ? "回答草稿已准备好" : "任务完成", "ok");
           onFinish();
           return;
         }

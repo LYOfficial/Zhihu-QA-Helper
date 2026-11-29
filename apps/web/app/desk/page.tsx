@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import { useRouter, useSearchParams } from "next/navigation";
 import React, { Suspense } from "react";
 import { createPortal } from "react-dom";
@@ -315,7 +317,7 @@ function RenderMarkdown({
   flushList(9999);
 
   return (
-    <div
+    <article
       style={{ fontSize: 15, lineHeight: 2, color: "var(--ink)" }}
       onClick={(e) => {
         if (!onPick) return;
@@ -326,13 +328,14 @@ function RenderMarkdown({
       }}
     >
       {blocks}
-    </div>
+    </article>
   );
 }
 
 /* ------------------------------------------------------------ 主组件 */
 
 function DeskInner() {
+  const t = useThemeCopy();
   const sp = useSearchParams();
   const router = useRouter();
   const wantId = sp.get("id") || "";
@@ -367,7 +370,9 @@ function DeskInner() {
   const [confirm, setConfirm] = React.useState<null | "answered" | "dismiss" | "reset">(null);
   const [resetting, setResetting] = React.useState(false);
   const resetInProgress = React.useRef(false);
-  const [tab, setTab] = React.useState<"doubt" | "source">("doubt");
+  const [tab, setTab] = React.useState<"doubt" | "source" | "images">("doubt");
+  const [materials, setMaterials] = React.useState(false);
+  const [more, setMore] = React.useState(false);
   const taRef = React.useRef<HTMLTextAreaElement>(null);
   const dirty = React.useRef(false);
   const serverMarkdown = React.useRef("");
@@ -379,6 +384,12 @@ function DeskInner() {
   const { copy } = useCopy();
 
   const draftId = current?.id ?? "";
+  React.useEffect(() => {
+    setMore(false);
+    setConfirm(null);
+    setMaterials(false);
+    setTab("doubt");
+  }, [draftId]);
   const viewedDraft = React.useRef(draftId);
   viewedDraft.current = draftId;
   const requiresDirection = editingDirection && se.data?.writingMode === "subjective" && current?.bucket === "selected"
@@ -418,7 +429,7 @@ function DeskInner() {
           setSavedDirection(data.direction || "");
           if (first || !dirty.current) {
             setMd(recovered ?? (asDirection ? data.direction || "" : serverMarkdown.current));
-            if (first) setMode("edit");
+            if (first) setMode(asDirection || recovered !== null ? "edit" : "preview");
             if (recovered !== null) dirty.current = true;
             setSavedAt(recovered !== null ? "已恢复本机未提交的改动"
               : (asDirection ? data.direction : serverMarkdown.current) ? "已保存" : "");
@@ -528,6 +539,7 @@ function DeskInner() {
   }, [md, mode]);
 
   function insertImage(file: string, caption?: string) {
+    if (editingDirection || !canEdit) return;
     if (md.includes(`[IMG:${file}]`)) {
       toast("这张图已经在正文中", "info");
       return;
@@ -625,14 +637,10 @@ function DeskInner() {
 
   if (!current) {
     return (
-      <div className="desk">
-        <div className="desk-side" />
-        <div className="desk-main">
-          <Empty glyph="案">
-            还没有要处理的问题。到「问题收件箱」选择一条，或先同步知乎邀请。
-          </Empty>
-        </div>
-      </div>
+      <main className="page"><header className="page-head"><h1 className="page-title">{t("写作台","御批案")}</h1></header>
+        <div className="page-body"><Empty glyph="文">{qs.loading ? "正在读取问题…" : qs.error || "还没有可以处理的问题。"}</Empty>
+          <button className="btn" onClick={() => router.push("/inbox")}>{t("打开收件箱","进奏章房")}</button></div>
+      </main>
     );
   }
 
@@ -641,49 +649,25 @@ function DeskInner() {
   const progress = Math.round((liveJob?.progress ?? 0) * 100);
   const canStart = !resetting && !processing && loadedId === draftId && (editingDirection || (!!researchStatus?.resumable && researchStatus.draftSaved));
 
+  const unresolved = doubts.filter((d) => d.status === "unverified" || d.status === "open").length;
+  const panelTitle = t("资料与核查", "随折考据");
   return (
-    <div className="desk">
-      {/* ---------------- 左：素材 ---------------- */}
-      <aside className="desk-side">
-        <div className="desk-side-head">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              marginBottom: 8,
-            }}
-          >
-            <span className="eyebrow" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-              资料与配图
-            </span>
-            <select
-              className="select"
-              style={{ flex: 1, minWidth: 0, fontSize: 11, padding: "3px 6px" }}
-              value={current.id}
-              aria-label="切换问题"
-              onChange={(e) => router.push(`/desk?id=${encodeURIComponent(e.target.value)}`)}
-            >
-              {pending.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.status === "pending_review" ? "待批 · " : ""}
-                  {p.title.slice(0, 22)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div style={{ fontSize: 11.5, color: "var(--ink-3)" }}>
-            {current.domain}
-            {current.subDomain ? ` / ${current.subDomain}` : ""} ·{" "}
-            {!current.fitEvaluated
-              ? "待评分"
-              : current.fit === 0
-                ? "未匹配"
-                : `契合 ${(current.fit * 100).toFixed(0)}`}
-          </div>
+    <main className="page writing-page">
+      <header className="page-head"><h1 className="page-title">{t("写作台", "御批案")}</h1>
+        <div className="page-actions"><label className="question-switch">{t("切换问题", "换一件奏章")} ▾
+          <select value={current.id} aria-label="切换问题" onChange={e => router.push(`/desk?id=${encodeURIComponent(e.target.value)}`)}>
+            {pending.map(p => <option key={p.id} value={p.id}>{p.status === "pending_review" ? t("待定稿 · ", "待批 · ") : ""}{p.title}</option>)}
+          </select></label>
+          <button className="btn" aria-expanded={materials} onClick={() => setMaterials(!materials)}>{panelTitle}{warnings.length > 0 ? ` · ${warnings.length} 条提示` : ""}</button>
         </div>
-
+      </header>
+      <div className="desk writing-layout" data-materials={materials}>
+      <aside className="desk-side surface" hidden={!materials} aria-label={panelTitle}>
+        <div className="desk-side-head">
+          <div className="list-tools"><h2>{panelTitle}</h2><button className="btn-icon" aria-label="关闭资料栏" onClick={() => setMaterials(false)}><IconX size={16} /></button></div>
+          <div className="view-tabs">{([["doubt","核查",doubts.length],["source","引用",citations.length],["images","配图",images.length]] as const).map(([key,label,count]) =>
+            <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{label} {count}</button>)}</div>
+        </div>
         <div className="desk-side-body">
           {loading && (
             <div style={{ padding: "10px 0", color: "var(--ink-3)", fontSize: 12 }}>
@@ -712,6 +696,7 @@ function DeskInner() {
             </div>
           )}
 
+          {tab === "images" && <>
           <SectionTitle count={images.length} right={<IllustrationTools key={draftId} question={current}
             disabled={processing || loadedId !== draftId}
             hasSources={citations.some((item) => !!item.url) || doubts.some((item) => !!item.evidence?.length)}
@@ -731,13 +716,13 @@ function DeskInner() {
                 <div
                   key={img.id}
                   className="img-card"
-                  draggable
+                  draggable={!editingDirection && canEdit}
                   onDragStart={(e) => {
                     e.dataTransfer.setData("text/plain", `[IMG:${img.filename}]`);
                     e.dataTransfer.effectAllowed = "copy";
                   }}
                   onClick={() => insertImage(img.filename, img.caption)}
-                  title={`点击插入 · ${img.sourceName}`}
+                  title={editingDirection ? "备选配图，生成正文后可插入" : `点击插入 · ${img.sourceName}`}
                 >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
@@ -755,31 +740,7 @@ function DeskInner() {
             </div>
           )}
 
-          <div style={{ display: "flex", gap: 2, marginBottom: 10 }}>
-            <button
-              className="btn btn-sm"
-              onClick={() => setTab("doubt")}
-              style={{
-                borderColor: tab === "doubt" ? "var(--ink-3)" : "transparent",
-                background: tab === "doubt" ? "var(--paper-raised)" : "transparent",
-                color: tab === "doubt" ? "var(--ink)" : "var(--ink-3)",
-              }}
-            >
-              核查 {doubts.length}
-            </button>
-            <button
-              className="btn btn-sm"
-              onClick={() => setTab("source")}
-              style={{
-                borderColor: tab === "source" ? "var(--ink-3)" : "transparent",
-                background: tab === "source" ? "var(--paper-raised)" : "transparent",
-                color: tab === "source" ? "var(--ink)" : "var(--ink-3)",
-              }}
-            >
-              来源 {citations.length}
-            </button>
-          </div>
-
+          </>}
           {tab === "doubt" ? (
             doubts.length === 0 ? (
               <p className="dim" style={{ fontSize: 11.5, lineHeight: 1.7 }}>
@@ -819,7 +780,7 @@ function DeskInner() {
                 </div>
               ))
             )
-          ) : citations.length === 0 ? (
+          ) : tab !== "source" ? null : citations.length === 0 ? (
             <p className="dim" style={{ fontSize: 11.5, lineHeight: 1.7 }}>
               还没有引用来源。
             </p>
@@ -845,71 +806,22 @@ function DeskInner() {
         </div>
       </aside>
 
-      {/* ---------------- 右：编辑器 ---------------- */}
-      <section className="desk-main">
-        <div style={{ padding: "16px 22px 12px", borderBottom: "1px solid var(--rule)" }}>
-          <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <h2
-                style={{
-                  fontFamily: "var(--font-kai)",
-                  fontSize: 20,
-                  fontWeight: 400,
-                  lineHeight: 1.45,
-                }}
-              >
-                {current.title}
-              </h2>
-              <div className="meta" style={{ marginTop: 5 }}>
-                <span className="chip blue">{current.domain}</span>
-                <span className="sep">·</span>
-                <span>{current.askerName || "匿名"} 邀请</span>
-                <span className="sep">·</span>
-                <span>
-                  <b>{current.answerCount}</b> 个回答
-                </span>
-                <span className="sep">·</span>
-                <a
-                  href={current.url}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    void openExternal(current.url);
-                  }}
-                >
-                  在知乎查看 ↗
-                </a>
-              </div>
-            </div>
-            <div style={{ display: "flex", gap: 2 }}>
-              <button
-                className="btn btn-sm"
-                onClick={() => setMode("edit")}
-                style={{
-                  borderColor: mode === "edit" ? "var(--ink-3)" : "transparent",
-                  background: mode === "edit" ? "var(--paper)" : "transparent",
-                }}
-              >
-                编辑
-              </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => setMode("preview")}
-                style={{
-                  borderColor: mode === "preview" ? "var(--ink-3)" : "transparent",
-                  background: mode === "preview" ? "var(--paper)" : "transparent",
-                }}
-              >
-                预览
-              </button>
-            </div>
-          </div>
+      <section className="desk-main surface">
+        {!editingDirection && <div className="editor-modes"><div className="segmented">
+          <button aria-pressed={mode === "edit"} onClick={() => setMode("edit")}>{t("编辑","执笔")}</button>
+          <button aria-pressed={mode === "preview"} onClick={() => setMode("preview")}>{t("预览","阅稿")}</button>
+        </div><span className="dim">{loadedId === draftId && savedAt === "已保存" ? t("草稿已保存", "奏稿已保存") : ""}</span></div>}
+        <div className="manuscript-heading">
+          <div className="dim">{[current.domain, current.subDomain, { imported: t("手动导入","亲自收录"), discovered: t("主动找题","访求新题"), invite: "邀请回答", recommend: "推荐回答" }[current.source]].filter(Boolean).join(" · ")}
+            <button className="text-action" onClick={() => void openExternal(current.url)}>查看原题 ↗</button></div>
+          <h2>{current.title}</h2>
         </div>
 
         {(processing || canStart || liveJob?.state === "failed" || draftError) && (
           <section className="research-card" aria-live="polite">
             <div className="research-card-title">
               {processing && <Spinner />}
-              <strong>{processing ? liveJob?.stage || "正在排队" : researchStatus?.resumable ? "有可继续的任务" : draftError ? "暂时无法连接" : "准备拟稿"}</strong>
+              <strong>{processing ? liveJob?.stage || "正在排队" : researchStatus?.resumable ? "有可继续的任务" : draftError ? "暂时无法连接" : (editingDirection ? t("答题思路", "批答思路") : "准备拟稿")}</strong>
               {processing && <span className="mono">{progress}%</span>}
             </div>
             {processing && <progress max={100} value={progress} aria-label="拟稿进度" />}
@@ -917,13 +829,10 @@ function DeskInner() {
             <p>{draftError || (liveJob?.state !== "done" && liveJob?.message) || (editingDirection
               ? requiresDirection ? "主观模式：先写下你的判断和理由，助手会沿着你的方向查证并拟稿。"
                 : "可先写下你的判断和解答方向；留空则直接拟稿。" : "先保存资料和正文，再补充核查与配图。")}</p>
-            {canStart && <button className="btn btn-primary btn-sm" disabled={requiresDirection && !md.trim()} onClick={runAgent}>
-              {researchStatus?.resumable ? "继续上次任务" : "生成初稿"}
-            </button>}
           </section>
         )}
         {loadedId === draftId && !editingDirection && savedDirection && <details className="author-direction">
-          <summary>查看原始答题思路</summary>
+          <summary>{t("查看原始答题思路","查看原批意")}</summary>
           <p>{savedDirection}</p>
         </details>}
         {/* 编辑器常驻不卸载：切到预览时光标位置也不会丢，
@@ -936,7 +845,7 @@ function DeskInner() {
             disabled={!canEdit}
             aria-label={editingDirection ? "答题思路" : "回答正文"}
             maxLength={editingDirection ? 6000 : undefined}
-            placeholder={editingDirection ? "例如：我的判断是……主要理由有两点……希望核对的是……" : "在这里修改回答正文。左侧配图点一下就能插到光标处。"}
+            placeholder={editingDirection ? "例如：我的判断是……主要理由有两点……希望核对的是……" : "在这里修改回答正文。可以从资料栏插入配图。"}
             onChange={(e) => {
               editMarkdown(e.target.value);
             }}
@@ -984,7 +893,10 @@ function DeskInner() {
             ) : savedAt}
           </span>
           <div className="grow" />
-          <button
+          <button className="btn btn-sm" onClick={() => setMore(true)}>更多 ▾</button>
+          {canStart && <button className="btn btn-primary" disabled={requiresDirection && !md.trim()} onClick={runAgent}>
+            {researchStatus?.resumable ? "继续上次任务" : t("生成回答草稿","交翰林院拟稿")}</button>}
+          {!editingDirection && <><button
             className="btn btn-sm"
             disabled={loadedId !== draftId || !md.trim()}
             onClick={() => {
@@ -995,33 +907,22 @@ function DeskInner() {
             <IconCopy size={13} /> 复制全文
           </button>
           <button
-            className="btn btn-sm"
+            className="btn btn-primary"
             onClick={() => openExternal(current.url)}
           >
             <IconExternal size={13} /> 去知乎作答
           </button>
-          <button className="btn btn-sm" disabled={processing || loadedId !== draftId} onClick={() => setConfirm("dismiss")}>
-            <IconX size={13} /> 弃用
-          </button>
-          {current.status === "pending_review" && !processing && (
-            <button className="btn btn-sm" disabled={!canEdit} onClick={() => setConfirm("reset")}>
-              <IconRefresh size={13} /> 清空并重新拟稿
-            </button>
-          )}
-          <button className="btn btn-sm btn-primary" disabled={processing || !canEdit || !md.trim()} onClick={() => setConfirm("answered")}>
-            <IconCheck size={13} /> 标记已回答
-          </button>
-        </div>
-
-        <div className="desk-foot">
-          <IconQuill size={12} />
-          <span>
-            {md.trim() ? `${citations.length} 条引用 · ${doubts.filter((d) => !d.source || d.status === "unverified" || d.status === "open").length} 处待核实` : "尚无正文"}
-          </span>
-          <span className="dim">·</span>
-          <span>仅保存本地草稿，不会代你发布</span>
+          </>}
         </div>
       </section>
+      </div>
+      {!editingDirection && <div className="desk-foot"><button className={unresolved ? "attention-link" : "text-action"} onClick={() => { setTab("doubt"); setMaterials(true); }}>{unresolved} 处待核实</button>
+        <span>引用 {citations.length} · 配图 {images.length}</span></div>}
+      {more && <Modal title={t("草稿操作","奏稿处置")} onClose={() => setMore(false)}><div className="action-list">
+        <button className="btn" disabled={processing || !canEdit || !md.trim() || editingDirection} onClick={() => { setMore(false); setConfirm("answered"); }}>标记已回答</button>
+        {current.status === "pending_review" && <button className="btn" disabled={processing || !canEdit} onClick={() => { setMore(false); setConfirm("reset"); }}>清空并重新拟稿</button>}
+        <button className="btn" disabled={processing || loadedId !== draftId} onClick={() => { setMore(false); setConfirm("dismiss"); }}>{t("弃用问题","撤下此奏")}</button>
+      </div></Modal>}
 
       {confirm === "answered" && (
         <Modal
@@ -1046,7 +947,7 @@ function DeskInner() {
       )}
 
       {confirm === "dismiss" && (
-        <Modal title="弃用这个问题？" sub={current.title} onClose={() => setConfirm(null)}>
+        <Modal title={t("弃用这个问题？","撤下这份奏章？")} sub={current.title} onClose={() => setConfirm(null)}>
           <p style={{ fontSize: 12.5, lineHeight: 1.8, color: "var(--ink-2)" }}>
             会删除本地草稿和配图。之后可以从「已弃用」恢复问题，但已删除的内容不会恢复。
           </p>
@@ -1073,7 +974,7 @@ function DeskInner() {
           </div>
         </Modal>
       )}
-    </div>
+    </main>
   );
 }
 

@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import { api } from "@/lib/api";
 import { useLoad } from "@/lib/hooks";
@@ -17,6 +19,7 @@ const allSteps = [
 ];
 
 export default function Onboarding({ account, canSyncNotifications, onExit }: { account: Session["user"]; canSyncNotifications: boolean; onExit: (path?: string) => void }) {
+  const t = useThemeCopy();
   const [step, setStep] = React.useState(0);
   const [job, setJob] = React.useState<Job | null>(null);
   const [starting, setStarting] = React.useState(false);
@@ -106,7 +109,7 @@ export default function Onboarding({ account, canSyncNotifications, onExit }: { 
       <div className="setup-heading"><span className="setup-icon"><Icon size={23} /></span><div>
         <small>第 {step + 1} 步 / 共 {steps.length} 步</small><h4>{current.title}</h4>
       </div></div>
-      <p className="setup-description">{current.text}</p>
+      <p className="setup-description">{current.key === "draft" ? t(current.text,"选一件奏章，写下批答思路。翰林院查证拟稿后呈到御批案，由你定稿并手动发布。") : current.text}</p>
       {current.key === "model" && <SettingsContent embeddedModel />}
       {current.key === "open" && <ZhihuOpenSection account={account} />}
       {current.key === "mode" && (config.data ? <WritingModePicker value={modeChoice ?? config.data.writingMode ?? "automatic"} onChange={saveMode} disabled={savingMode} /> : <Spinner />)}
@@ -131,7 +134,7 @@ export default function Onboarding({ account, canSyncNotifications, onExit }: { 
         <strong>{job.state === "failed" ? "未完成" : job.state === "done" ? "已完成" : job.stage}</strong>
         {job.state === "running" && <progress max={1} value={job.progress} />}
         <span>{job.message}</span>
-        {job.state === "failed" && activeQuestion && <button className="btn btn-sm" onClick={() => void finish(`/desk?id=${activeQuestion}`)}>去写作台继续</button>}
+        {job.state === "failed" && activeQuestion && <button className="btn btn-sm" onClick={() => void finish(`/desk?id=${activeQuestion}`)}>{t("去写作台继续","回御批案继续")}</button>}
       </div>}
       {error && <p className="hint" role="alert">{error}</p>}
     </section>
@@ -142,7 +145,7 @@ export default function Onboarding({ account, canSyncNotifications, onExit }: { 
         {step < steps.length - 1 ? <button className="btn btn-primary" disabled={finishing || starting || savingMode} onClick={() => move(step + 1)}>
           {running ? "任务继续，进入下一步" : "下一步"} <IconArrowRight size={14} />
         </button> : <button className="btn btn-primary" disabled={finishing} onClick={() => void finish(activeQuestion ? `/desk?id=${activeQuestion}` : "/inbox")}>
-          <IconCheck size={14} /> {activeQuestion ? "前往写作台" : "完成引导"}
+          <IconCheck size={14} /> {activeQuestion ? t("前往写作台","前往御批案") : "完成引导"}
         </button>}
       </div>
     </div>

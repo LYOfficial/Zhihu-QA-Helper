@@ -1,85 +1,59 @@
-/* =========================================================================
-   知乎答主助手 · 设计系统
-   基调：宣纸与墨。纸不是纯白，墨不是纯黑，重点用朱砂批红。
-   所有质感靠「细线 + 层次 + 字重」建立，不用阴影堆砌、不用渐变炫技。
-   ========================================================================= */
-
 :root {
-  --paper: #f6f6f7;
-  --paper-raised: #ffffff;
-  --paper-sunken: #eeeff1;
-  --ink: #22242a;
-  --ink-2: #525761;
-  --ink-3: #666d78;
-  --ink-4: #747a85;
-  --rule: rgba(31, 35, 41, 0.1);
-  --rule-2: rgba(31, 35, 41, 0.18);
-  --blue: #1772f6;
-  --blue-deep: #0f5ec7;
-  --blue-wash: rgba(23, 114, 246, 0.08);
-  --cinnabar: #e2554d;
-  --cinnabar-wash: rgba(226, 85, 77, 0.09);
-  --moss: #2f8f63;
-  --moss-wash: rgba(47, 143, 99, 0.1);
-  --amber: #b27a17;
-
-  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
-    "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
+  --paper: #f6f7f9;
+  --paper-raised: #fff;
+  --paper-sunken: #eff2f6;
+  --ink: #232833;
+  --ink-2: #495563;
+  --ink-3: #606b7a;
+  --ink-4: #687585;
+  --rule: #e3e7ec;
+  --rule-2: #d6dde6;
+  --blue: #176de3;
+  --blue-deep: #135fc8;
+  --blue-wash: #eaf2ff;
+  --cinnabar: #ac473e;
+  --cinnabar-wash: #faeae7;
+  --moss: #277154;
+  --moss-wash: #e7f1eb;
+  --amber: #80591c;
+  --hero-bg: #edf4ff;
+  --hero-line: #cfdef4;
+  --series-light: #a5c5f5;
+  --series-dark: #2269c7;
+  --surface-radius: 11px;
+  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
   --font-kai: var(--font-sans);
-  --font-num: "Cambria", "Georgia", "Times New Roman", "Songti SC", serif;
-
+  --font-num: "Segoe UI", var(--font-sans);
   --side: 202px;
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 html[data-theme="paper"] {
-  --paper: #f5f2ea;
-  --paper-raised: #fbf9f4;
-  --paper-sunken: #eeeade;
-  --ink: #1b1a17;
-  --ink-2: #4c473c;
-  --ink-3: #8a8375;
-  --ink-4: #b6ae9d;
-  --rule: rgba(27, 26, 23, 0.11);
-  --rule-2: rgba(27, 26, 23, 0.2);
-  --blue: #0b5fa5;
-  --blue-deep: #08456f;
-  --blue-wash: rgba(11, 95, 165, 0.07);
-  --cinnabar: #b0342a;
-  --cinnabar-wash: rgba(176, 52, 42, 0.08);
-  --moss: #4c7055;
-  --moss-wash: rgba(76, 112, 85, 0.09);
-  --amber: #96681a;
-  --font-kai: "KaiTi", "STKaiti", "Kaiti SC", "Songti SC", "SimSun", serif;
+  --paper: #f1eadb;
+  --paper-raised: #fcf8ee;
+  --paper-sunken: #ece3d3;
+  --ink: #332c24;
+  --ink-2: #51473b;
+  --ink-3: #706251;
+  --ink-4: #706251;
+  --rule: #d8cbb6;
+  --rule-2: #c9b99d;
+  --blue: #923a30;
+  --blue-deep: #762e27;
+  --blue-wash: #f0e0d3;
+  --cinnabar: #923a30;
+  --cinnabar-wash: #f0e0d3;
+  --moss: #47654f;
+  --moss-wash: #e4ebdf;
+  --amber: #74541d;
+  --hero-bg: #f8f0df;
+  --hero-line: #c9b694;
+  --series-light: #ab926b;
+  --series-dark: #913a30;
+  --surface-radius: 3px;
+  --font-kai: "STSong", "SimSun", "Noto Serif SC", serif;
+  --font-num: Georgia, var(--font-kai);
 }
-
-html[data-theme="paper"] body {
-  background-image: repeating-linear-gradient(
-      118deg,
-      rgba(27, 26, 23, 0.014) 0px,
-      rgba(27, 26, 23, 0.014) 1px,
-      transparent 1px,
-      transparent 3px
-    ),
-    radial-gradient(1100px 620px at 78% -12%, rgba(255, 252, 243, 0.9), transparent 70%),
-    radial-gradient(900px 520px at -8% 108%, rgba(238, 232, 214, 0.65), transparent 68%);
-  background-attachment: fixed;
-}
-
-html[data-theme="paper"] .side {
-  background: linear-gradient(180deg, rgba(251, 249, 244, 0.92), rgba(243, 240, 231, 0.78));
-}
-
-html[data-theme="paper"] .side-item[data-active="true"] {
-  background: var(--paper-raised);
-  color: var(--ink);
-  box-shadow: inset 0 0 0 1px var(--rule);
-}
-
-html[data-theme="paper"] .side-item[data-active="true"]::before {
-  background: var(--cinnabar);
-}
-
 .theme-toggle {
   display: flex;
   align-items: center;

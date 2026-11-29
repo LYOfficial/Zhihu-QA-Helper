@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import { api } from "@/lib/api";
 import { Modal, Spinner } from "./ui";
@@ -7,6 +9,7 @@ import { Modal, Spinner } from "./ui";
 type Result = { url: string; id?: string; error?: string };
 
 export default function ImportQuestions({ onImported }: { onImported: () => void }) {
+  const t = useThemeCopy();
   const [open, setOpen] = React.useState(false);
   const [text, setText] = React.useState("");
   const [results, setResults] = React.useState<Result[]>([]);
@@ -32,8 +35,8 @@ export default function ImportQuestions({ onImported }: { onImported: () => void
   }
 
   return <>
-    <button className="btn" onClick={() => { setOpen(true); setText(""); setResults([]); setError(""); }}>＋ 导入问题</button>
-    {open && <Modal title="导入知乎问题" sub="可粘贴知乎分享时复制的整段文本，每次最多 10 条链接。" width={540} onClose={close}>
+    <button className="btn" onClick={() => { setOpen(true); setText(""); setResults([]); setError(""); }}>＋ {t("导入问题", "收录奏章")}</button>
+    {open && <Modal title={t("导入知乎问题", "收录奏章")} sub="可粘贴知乎分享时复制的整段文本，每次最多 10 条链接。" width={540} onClose={close}>
       <form onSubmit={submit}>
         <div className="field">
           <label htmlFor="question-share-links">问题或回答链接</label>

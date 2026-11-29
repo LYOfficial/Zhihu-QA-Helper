@@ -1,10 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import Shell from "@/components/Shell";
 import "./globals.css";
+import "./workspace.css";
 
 export const metadata: Metadata = {
-  title: "知乎答主助手 · 案头",
-  description: "垂直领域答主的问题筛选、材料核查与批阅台",
+  title: "知乎答主助手",
+  description: "垂直领域答主的问题筛选、资料核查与回答编辑",
 };
 
 export const viewport: Viewport = {

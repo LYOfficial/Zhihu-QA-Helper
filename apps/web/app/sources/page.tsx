@@ -1,5 +1,7 @@
 "use client";
 
+import { useThemeCopy } from "@/lib/theme";
+
 import React from "react";
 import {
   Empty,
@@ -7,8 +9,7 @@ import {
   IconRefresh,
   SectionTitle,
   Spinner,
-  Stars,
-  Toggle,
+  Modal,
 } from "@/components/ui";
 import { api, openExternal, toast } from "@/lib/api";
 import { useLoad } from "@/lib/hooks";
@@ -30,6 +31,12 @@ const USE_LABEL: Record<string, string> = {
 };
 
 export default function SourcesPage() {
+  const t = useThemeCopy();
+  const [domain, setDomain] = React.useState("all");
+  const [filter, setFilter] = React.useState("all");
+  const [detailId, setDetailId] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const saveLock = React.useRef(false);
   const loaded = useLoad<{ sources: Source[] }>(() => api.get("/api/sources"));
   const [list, setList] = React.useState<Source[]>([]);
   const [busy, setBusy] = React.useState(false);
@@ -39,12 +46,15 @@ export default function SourcesPage() {
   }, [loaded.data]);
 
   async function persist(next: Source[]) {
-    setList(next);
+    if (saveLock.current) return;
+    saveLock.current = true;
+    setSaving(true);
     try {
       await api.put("/api/sources", { sources: next });
+      setList(next);
     } catch (e) {
       toast(e instanceof Error ? e.message : "保存失败", "err");
-    }
+    } finally { saveLock.current = false; setSaving(false); }
   }
 
   function toggle(id: string, enabled: boolean) {
@@ -70,127 +80,32 @@ export default function SourcesPage() {
 
   const domains = Array.from(new Set(list.map((s) => s.domain)));
 
-  const body = (
-    <>
-      {list.length === 0 ? (
-        <Empty glyph="源">
-          还没有权威来源。做完领域画像后，系统会按领域自动检索维基、官方文档与垂直社区；
-          你也可以先在这里等它跑完。
-        </Empty>
-      ) : (
-        domains.map((d) => (
-          <div key={d} style={{ marginBottom: 28 }}>
-            <SectionTitle count={list.filter((s) => s.domain === d).length}>{d || "未分类"}</SectionTitle>
-            <table className="table">
-              <thead>
-                <tr>
-                  <th style={{ width: "30%" }}>平台</th>
-                  <th style={{ width: 68 }}>类型</th>
-                  <th style={{ width: 84 }}>可信度</th>
-                  <th style={{ width: 120 }}>用途</th>
-                  <th>说明</th>
-                  <th style={{ width: 60 }} className="right">
-                    启用
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {list
-                  .filter((s) => s.domain === d)
-                  .map((s) => (
-                    <tr key={s.id}>
-                      <td>
-                        <div className="name">{s.name}</div>
-                        <a
-                          className="url"
-                          href={s.baseUrl}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            void openExternal(s.baseUrl);
-                          }}
-                        >
-                          {s.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "")}
-                        </a>
-                      </td>
-                      <td>
-                        <span className="chip">{KIND_LABEL[s.kind] || s.kind}</span>
-                      </td>
-                      <td>
-                        <button
-                          title="点击调整可信度"
-                          onClick={() => setTrust(s.id, s.trust >= 5 ? 3 : s.trust + 1)}
-                          style={{ background: "transparent" }}
-                        >
-                          <Stars n={s.trust} />
-                        </button>
-                      </td>
-                      <td>
-                        <div style={{ display: "flex", gap: 3, flexWrap: "wrap" }}>
-                          {s.useFor.map((u) => (
-                            <span className="chip" key={u} style={{ fontSize: 10 }}>
-                              {USE_LABEL[u] || u}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td style={{ color: "var(--ink-3)", fontSize: 12, lineHeight: 1.65 }}>
-                        {s.notes || "—"}
-                      </td>
-                      <td className="right">
-                        <Toggle on={s.enabled} onChange={(v) => toggle(s.id, v)} />
-                      </td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-          </div>
-        ))
-      )}
-    </>
-  );
+  const visible = list.filter(s => (domain === "all" || domain === s.domain) &&
+    (filter === "all" || s.enabled === (filter === "enabled")));
+  const detail = list.find(s => s.id === detailId);
 
-  return (
-    <main className="page">
-      <header className="page-head">
-        <div>
-          <h1 className="page-title">
-            到哪里查证 <small>SOURCES OF TRUTH</small>
-          </h1>
-          <p className="page-sub">
-            拟稿时的取材范围。可信度越高越优先抓取，取图也只从这些站点拿。
-          </p>
-        </div>
-        <div className="page-actions">
-          <button className="btn" onClick={rediscover} disabled={busy}>
-            {busy ? <Spinner /> : <IconRefresh size={14} />} 重新检索
-          </button>
-        </div>
-      </header>
-
-      <div className="page-body">
-
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 10,
-          padding: "10px 14px",
-          border: "1px solid var(--rule)",
-          background: "linear-gradient(120deg, var(--paper-raised), transparent)",
-          marginBottom: 24,
-          fontSize: 12,
-          color: "var(--ink-3)",
-          lineHeight: 1.7,
-        }}
-      >
-        <IconGlobe size={15} />
-        <span>
-          只有勾选的来源会被抓取。关掉某个站点后，已生成的稿子不会变，但下次拟稿不再引用它。
-        </span>
-      </div>
-
-      {body}
-    </div>
-    </main>
-  );
+  return <main className="page"><header className="page-head">
+    <div><h1 className="page-title">{t("资料来源","典籍库")}</h1><p className="page-sub">{t("写回答草稿时会参考已启用的站点。","翰林院拟稿，依此册所列来源查证。")}</p></div>
+    <button className="btn" onClick={rediscover} disabled={busy || saving}>{busy ? <Spinner /> : <IconRefresh size={14} />}{t("重新检索","访求典籍")}</button>
+  </header><div className="page-body flows">
+    <div className="list-tools"><select aria-label="筛选领域" className="select" value={domain} onChange={e => setDomain(e.target.value)}>
+      <option value="all">全部领域</option>{domains.map(d => <option key={d} value={d}>{d || "未分类"}</option>)}</select>
+      <div className="segmented">{[["all","全部"],["enabled","已启用"],["disabled","已停用"]].map(([key,label]) => <button key={key} aria-pressed={filter===key} onClick={() => setFilter(key)}>{label}</button>)}</div></div>
+    {domains.map(d => {
+      const sources = visible.filter(s => s.domain === d);
+      if (!sources.length) return null;
+      return <section key={d}><SectionTitle right={`${sources.length} 个来源`}>{d || "未分类"}</SectionTitle>
+        <div className="surface"><div className="source-row question-columns"><span>站点</span><span>类型</span><span>启用</span><span /></div>
+          {sources.map(s => <div className="source-row" key={s.id}><button className="source-name" onClick={() => setDetailId(s.id)}><IconGlobe size={17} /><span className="row-copy"><strong>{s.name}</strong><small>{s.baseUrl.replace(/^https?:\/\//,"").replace(/\/$/,"")}</small></span></button>
+            <span>{KIND_LABEL[s.kind] || s.kind}</span><button className="toggle" aria-label={`启用 ${s.name}`} aria-pressed={s.enabled} data-on={s.enabled} disabled={saving || busy} onClick={() => toggle(s.id,!s.enabled)} />
+            <button className="btn-icon" aria-label={`查看 ${s.name} 详情`} onClick={() => setDetailId(s.id)}>›</button></div>)}
+        </div></section>;
+    })}
+    {!visible.length && <Empty glyph="源">{loaded.loading ? "正在读取来源…" : loaded.error || (list.length ? "当前筛选下没有来源。" : "暂无来源，可先分析领域画像，再检索相关站点。")}</Empty>}
+    {detail && <Modal title={detail.name} sub={detail.domain} onClose={() => setDetailId("")}>
+      <p>{detail.notes || "暂无说明。"}</p><dl className="detail-metrics"><dt>用途</dt><dd>{detail.useFor.map(u => USE_LABEL[u] || u).join("、") || "—"}</dd><dt>可信度</dt><dd>
+        <select className="select" aria-label="可信度" value={detail.trust} disabled={saving || busy} onChange={e => setTrust(detail.id,Number(e.target.value))}>{[1,2,3,4,5].map(n => <option key={n} value={n}>{n} / 5</option>)}</select></dd></dl>
+      <button className="btn" onClick={() => void openExternal(detail.baseUrl)}>打开来源网站 ↗</button>
+    </Modal>}
+  </div></main>;
 }
