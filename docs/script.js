@@ -5,11 +5,13 @@ function initGallery() {
   const track = gallery.querySelector('.gallery-track');
   const slides = Array.from(track.querySelectorAll('.gallery-slide'));
   const caption = gallery.querySelector('.gallery-caption');
+  const description = gallery.querySelector('.gallery-description');
   const count = gallery.querySelector('.gallery-count');
   const thumbs = gallery.querySelector('.gallery-thumbs');
   const dialog = document.querySelector('.gallery-dialog');
   const dialogImage = dialog.querySelector('img');
   const dialogTitle = dialog.querySelector('#gallery-dialog-title');
+  const dialogDescription = dialog.querySelector('.gallery-description');
   const original = dialog.querySelector('a');
   const arrows = [...gallery.querySelectorAll('[data-gallery-step]'), ...dialog.querySelectorAll('[data-gallery-step]')];
   let current = slides.findIndex(slide => slide.classList.contains('is-current'));
@@ -47,6 +49,7 @@ function initGallery() {
     dialogTitle.textContent = `${current + 1} / ${slides.length} · ${slide.dataset.title}`;
     dialogImage.src = slide.href;
     dialogImage.alt = slide.querySelector('img').alt;
+    dialogDescription.textContent = slide.dataset.description;
     original.href = slide.href;
   }
 
@@ -59,6 +62,7 @@ function initGallery() {
       buttons[slideIndex].setAttribute('aria-current', String(selected));
     });
     caption.textContent = slides[current].dataset.title;
+    description.textContent = slides[current].dataset.description;
     count.textContent = `${current + 1} / ${slides.length}`;
     arrows.forEach(arrow => {
       arrow.disabled = Number(arrow.dataset.galleryStep) < 0 ? current === 0 : current === slides.length - 1;
