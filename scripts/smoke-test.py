@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -45,6 +46,7 @@ def wait_for(check, timeout=12):
 class Agent(BaseHTTPRequestHandler):
     calls = Counter()
     review_release = threading.Event()
+    scan_gates = {}
 
     def send(self, payload):
         data = json.dumps(payload, ensure_ascii=False).encode()
@@ -67,7 +69,27 @@ class Agent(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         stage = self.path.rsplit("/", 1)[-1]
         self.calls[stage] += 1
-        if self.path == "/v1/zhihu-open/test":
+        if self.path.startswith("/v1/notification-browser/"):
+            assert self.headers.get("Authorization", "").startswith("Bearer ")
+            if stage in self.scan_gates:
+                self.scan_gates[stage].wait(15)
+        if self.path == "/v1/notification-browser/connect":
+            assert self.headers.get("Authorization", "").startswith("Bearer ")
+            self.send({"ok": True, "account": payload["account"]})
+        elif self.path == "/v1/notification-browser/page":
+            self.send({"ok": True, "page": {"data": [], "paging": {"is_end": True}}})
+        elif self.path == "/v1/notification-browser/data":
+            url = urllib.parse.urlsplit(payload["url"])
+            if url.path.startswith("/api/v4/questions/"):
+                item = {"id": url.path.rsplit("/", 1)[1], "title": QUESTION, "answer_count": 0}
+            elif url.path.endswith("/creators/creations/v2/answer"):
+                item = {"data": [{"data": {"id": "900", "question_id": "901", "title": "历史作答"},
+                                  "reaction": {"read_count": 808, "like_count": 0, "vote_up_count": 9,
+                                               "comment_count": 1, "collect_count": 2}}], "paging": {"is_end": True}}
+            else:
+                item = {"data": [], "paging": {"is_end": True}}
+            self.send({"ok": True, "page": item})
+        elif self.path == "/v1/zhihu-open/test":
             assert payload == {"zhihuAccessSecret": "local-smoke-fixture"}
             self.send({"user_contents": {"ok": True, "message": "连接成功"},
                        "zhihu_search": {"ok": True, "message": "连接成功"},
@@ -149,7 +171,7 @@ class Smoke:
             process.wait(timeout=5)
 
     def seed(self):
-        with sqlite3.connect(self.directory / "zhihu-qa.db") as database:
+        with closing(sqlite3.connect(self.directory / "zhihu-qa.db")) as database, database:
             database.execute("UPDATE settings SET auto_sync=0")
             database.execute("""INSERT INTO account (id,name,cookie,zhihu_id,oauth_session,oauth_expires_at)
                                 VALUES (1,'本机测试答主','fixture','first-account','fixture-session',unixepoch()+3600)""")
@@ -175,6 +197,36 @@ class Smoke:
             self.seed()
             assert self.request("/session")["onboardingRequired"]
             assert {item["id"] for item in self.request("/questions?status=all")["questions"]} == {"rail", "other"}
+            try:
+                self.request("/session/onboarding/finish", "POST", {})
+            except urllib.error.HTTPError as error:
+                assert error.code == 400 and "扫码" in json.load(error)["error"]
+            else:
+                raise AssertionError("未扫码即可跳过引导")
+            Agent.scan_gates = {stage: threading.Event() for stage in ("open", "connect", "save", "verify")}
+            try:
+                scan = self.request("/session/notifications/connect", "POST", {})["jobId"]
+                for action, title in zip(Agent.scan_gates, ("打开扫码窗口", "等待手机确认", "扫码成功", "验证邀请通知")):
+                    wait_for(lambda: self.request("/jobs/" + scan)["stage"] == title)
+                    assert not self.request("/session")["notificationLinked"]
+                    Agent.scan_gates[action].set()
+            finally:
+                for gate in Agent.scan_gates.values():
+                    gate.set()
+                Agent.scan_gates = {}
+            wait_for(lambda: self.request("/session")["notificationLinked"])
+            with closing(sqlite3.connect(self.directory / "zhihu-qa.db")) as database, database:
+                database.execute("""UPDATE questions SET metrics='{"views":101,"followers":2,"answers":5}'
+                                    WHERE id='rail'""")
+            job = self.request("/questions/metrics/sync", "POST", {})["jobId"]
+            wait_for(lambda: self.request("/jobs/" + job)["state"] == "done")
+            metrics = self.request("/questions/rail")["metrics"]
+            assert (metrics["views"], metrics["followers"], metrics["answers"]) == (101, 2, 0)
+            job = self.request("/answers/sync", "POST", {})["jobId"]
+            wait_for(lambda: self.request("/jobs/" + job)["state"] == "done")
+            assert self.request("/answers")["answers"][0]["metrics"] == {
+                "reads": 808, "votes": 9, "likes": 0, "comments": 1, "favorites": 2}
+            print("PASS 扫码阶段可见、验证后连接、历史作答五项指标、原题部分字段更新及零值")
             self.request("/session/onboarding/finish", "POST", {})
             assert not self.request("/session")["onboardingRequired"]
             shares = "另一条测试问题 - 知乎\nhttps://www.zhihu.com/question/123456789\nhttps://www.zhihu.com/question/123456789/answer/12\nhttps://zhuanlan.zhihu.com/p/555"
@@ -259,7 +311,7 @@ class Smoke:
         wait_for(lambda: enabled.is_checked() and "已保存" in (secret.get_attribute("placeholder") or ""))
         assert secret.input_value() == ""
         zhihu.screenshot(path=output / "zhihu-open-settings.png")
-        with sqlite3.connect(self.directory / "zhihu-qa.db") as database:
+        with closing(sqlite3.connect(self.directory / "zhihu-qa.db")) as database, database:
             database.execute("UPDATE account SET zhihu_id='other-account' WHERE id=1")
         assert self.request(credentials_path) == {**expected, "profileEnabled": False}
         enabled.uncheck()
@@ -269,12 +321,12 @@ class Smoke:
         zhihu.get_by_text("知乎搜索：连接成功", exact=True).wait_for()
         zhihu.get_by_role("button", name="移除密钥").click()
         wait_for(lambda: self.request(credentials_path) == initial)
-        with sqlite3.connect(self.directory / "zhihu-qa.db") as database:
+        with closing(sqlite3.connect(self.directory / "zhihu-qa.db")) as database, database:
             database.execute("UPDATE account SET zhihu_id='first-account' WHERE id=1")
         print("PASS 知乎开放平台设置：外链、凭证测试、保存、重载不回显、账户隔离、关闭、移除")
 
     def check_workspace_themes(self, page, output):
-        with sqlite3.connect(self.directory / "zhihu-qa.db") as db:
+        with closing(sqlite3.connect(self.directory / "zhihu-qa.db")) as db, db:
             db.execute("UPDATE profile_meta SET status='ready', summary='常回答铁路信号问题', evidence='[\"测试线路配置记录\"]' WHERE id=1")
             db.execute("INSERT OR REPLACE INTO profile_terms (id,kind,label,keywords,weight) VALUES (?,?,?,?,?)",
                        ("theme-term", "primary", "铁路", '["信号"]', 0.9))
@@ -347,6 +399,8 @@ class Smoke:
             login = page.get_by_role("button", name="使用知乎账号登录")
             login.click()
             page.get_by_role("status").filter(has_text="请在浏览器完成知乎授权").wait_for()
+            page.route("**/api/session/oauth/poll", lambda route: route.fulfill(json={"status": "exchanging"}))
+            page.get_by_text("已收到知乎授权，正在验证账号…").wait_for()
             page.get_by_role("button", name="取消授权等待").click()
             login.wait_for()
             page.screenshot(path=output / "oauth-login.png")
@@ -355,9 +409,11 @@ class Smoke:
             page.goto(self.base + "/settings/")
             page.get_by_role("button", name="重新查看使用引导").click()
             guide = page.get_by_role("dialog", name="欢迎使用知乎答主助手")
+            guide.get_by_role("heading", name="扫码连接邀请通知（必填）").wait_for()
+            guide.get_by_role("button", name="下一步").click()
             guide.get_by_role("heading", name="连接大模型").wait_for()
             guide.get_by_role("button", name="下一步").click()
-            guide.get_by_role("heading", name="配置知乎 Access Secret").wait_for()
+            guide.get_by_role("heading", name="知乎 Access Secret（选填）").wait_for()
             guide.get_by_role("button", name="下一步").click()
             guide.get_by_role("radio", name="主观模式").check()
             wait_for(lambda: self.request("/settings")["writingMode"] == "subjective")
@@ -367,7 +423,7 @@ class Smoke:
             for title in ["分析领域画像", "同步问题", "试写第一份初稿"]:
                 guide.get_by_role("button", name="下一步").click()
                 guide.get_by_role("heading", name=title).wait_for()
-            guide.get_by_role("button", name="跳过引导").click()
+            guide.get_by_role("button", name="跳过其余步骤").click()
             guide.wait_for(state="hidden")
             page.screenshot(path=output / "settings.png")
             page.goto(self.base + "/inbox/")
@@ -385,7 +441,7 @@ class Smoke:
             page.screenshot(path=output / "import-questions.png")
             dialog.get_by_role("button", name="完成").click()
             assert "另一条测试问题" in page.locator("article.question-row").first.inner_text()
-            print("PASS 界面：精简设置、六步引导、模式切换、分享文本批量导入与置顶")
+            print("PASS 界面：精简设置、七步引导、模式切换、分享文本批量导入与置顶")
             page.goto(self.base + "/desk/?id=rail")
             editor = page.get_by_role("textbox", name="回答正文")
             page.get_by_role("button", name="编辑", exact=True).click()

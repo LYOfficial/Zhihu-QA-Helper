@@ -5348,6 +5348,7 @@ dependencies = [
  "axum",
  "chrono",
  "dirs 5.0.1",
+ "dom_query",
  "once_cell",
  "rand",
  "reqwest 0.12.28",

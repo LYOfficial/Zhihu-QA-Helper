@@ -128,7 +128,7 @@ pub(crate) fn account_identity(conn: &rusqlite::Connection) -> Result<(String, S
 pub(crate) async fn account_client(state: &AppState) -> Result<(String, String, ZhihuClient)> {
     let db = state.db.lock().await;
     let (account_id, token) = account_identity(&db.conn)?;
-    Ok((account_id, token, crate::state::zhihu_client_from_db(&db)?))
+    Ok((account_id, token, state.zhihu_client(&db)?))
 }
 
 fn remember_answers(conn: &rusqlite::Connection, account_id: &str, answers: &[Value]) -> Result<usize> {
@@ -399,7 +399,7 @@ pub async fn start_question_discovery(state: &crate::state::Shared) -> Result<St
         let terms = load_terms(&db.conn)?;
         anyhow::ensure!(!terms.is_empty(), "请先分析领域画像或添加擅长的领域，再主动找题");
         let open = ZhihuOpenSettings::load(&db)?;
-        (account_id, token, terms, if open.enabled { open.secret } else { String::new() }, crate::state::zhihu_client_from_db(&db)?)
+        (account_id, token, terms, if open.enabled { open.secret } else { String::new() }, state.zhihu_client(&db)?)
     };
     let job = job_start(state, "discover_questions", None, "正在准备按领域找题").await;
     let job_id = job.clone();
@@ -592,10 +592,18 @@ pub struct SyncReport {
 }
 
 pub async fn run_sync(state: &crate::state::Shared) -> Result<SyncReport> {
-    run_sync_window(state, None).await
+    let session = current_sync_session(state).await?;
+    let job = job_start(state, "sync", None, "正在连接知乎").await;
+    finish_notification_sync(state, &job, None, false, &session).await
 }
 
-pub async fn start_sync(state: &crate::state::Shared, days: Option<i64>, select_only: bool) -> String {
+async fn current_sync_session(state: &AppState) -> Result<String> {
+    state.db.lock().await.conn.query_row("SELECT oauth_session FROM active_account", [], |r| r.get(0))
+        .optional()?.ok_or_else(|| anyhow::anyhow!("请先登录知乎账号"))
+}
+
+pub async fn start_sync(state: &crate::state::Shared, days: Option<i64>, select_only: bool) -> Result<String> {
+    let session = current_sync_session(state).await?;
     let message = if days.is_some() {
         "正在准备最近 3 天通知"
     } else {
@@ -605,16 +613,9 @@ pub async fn start_sync(state: &crate::state::Shared, days: Option<i64>, select_
     let state = state.clone();
     let job_id = job.clone();
     tokio::spawn(async move {
-        let result = sync_inner(&state, &job_id, days, select_only, None).await;
-        match &result {
-            Ok(report) => job_end(&state, &job_id, true, &report.message).await,
-            Err(error) => {
-                job_end(&state, &job_id, false, &format!("{error}")).await;
-                tracing::error!(target: "sync", job_id = %job_id, "通知同步失败：{error:#}");
-            }
-        }
+        let _ = finish_notification_sync(&state, &job_id, days, select_only, &session).await;
     });
-    job
+    Ok(job)
 }
 
 /// 内核被杀或重启后，库里会留下永远「running」的任务和永远「researching」的问题。
@@ -649,56 +650,67 @@ pub async fn recover_stale_jobs(state: &AppState) {
 }
 
 pub async fn sync_after_login(state: &crate::state::Shared, expected: Option<&str>) {
-    let (account, session, client, secret) = {
+    let (account, session, secret, checked) = {
         let mut last = state.login_sync_session.lock().await;
         let db = state.db.lock().await;
-        let Ok((account, session)) = db.conn.query_row(
-            "SELECT zhihu_id, oauth_session FROM active_account", [],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        let Ok((account, session, checked)) = db.conn.query_row(
+            "SELECT zhihu_id, oauth_session, login_notifications_checked FROM active_account", [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
         ) else { return; };
         if *last == session || expected.is_some_and(|expected| expected != session) {
             return;
         }
-        let Ok(client) = crate::state::zhihu_client_from_db(&db) else { return; };
+        if onboarding_required(&db.conn).unwrap_or(true) && !crate::notification_login::linked(&db.conn).unwrap_or(false) {
+            return;
+        }
         let settings = ZhihuOpenSettings::load(&db).unwrap_or_default();
         let secret = settings.profile_enabled(&account).then_some(settings.secret);
         last.clone_from(&session);
-        (account, session, client, secret)
+        (account, session, secret, checked)
     };
+    let linked = crate::notification_login::linked(&state.db.lock().await.conn).unwrap_or(false);
+    let legacy = state.zhurl.refresh(state, &session).await.is_ok();
+    let has_notifications = if checked {
+        linked || legacy
+    } else {
+        let job = job_start(state, "sync", None, "登录后同步最近 3 天通知").await;
+        let synced = finish_notification_sync(state, &job, Some(3), true, &session).await.is_ok();
+        let db = state.db.lock().await;
+        if let Err(error) = db.conn.execute(
+            "UPDATE account SET login_notifications_checked=1 WHERE oauth_session=?1", [&session],
+        ) { tracing::warn!("保存登录同步状态失败：{error}"); }
+        synced
+    };
+    if ensure_current_session(&state.db.lock().await.conn, &session).is_err() { return; }
     if let Err(error) = crate::creator::start_answer_sync(state, Some(&account)).await {
         tracing::debug!("登录后未启动回答同步：{error}");
     }
-    let job = job_start(state, "sync", None, "登录后同步知乎问题").await;
-    let result = async {
-        let official_error = if let Some(secret) = secret {
-            match sync_recommended_questions(state, &job, &session, &account, &secret).await {
-                Ok(message) => return Ok(message),
-                Err(error) => Some(error),
-            }
-        } else { None };
-        if client.require_web_session().is_ok() {
-            if let Ok(report) = sync_inner(state, &job, Some(3), true, Some(&session)).await {
-                return Ok(report.message);
-            }
+    if let Some(secret) = secret {
+        let job = job_start(state, "discover_questions", None, "登录后读取知乎推荐问题").await;
+        match sync_recommended_questions(state, &job, &session, &account, &secret).await {
+            Ok(message) => { job_end(state, &job, true, &message).await; return; }
+            Err(error) => job_end(state, &job, false, &format!("推荐问题未同步：{error}")).await,
         }
-        let terms = {
-            let db = state.db.lock().await;
-            ensure_current_session(&db.conn, &session)?;
-            load_terms(&db.conn)?
-        };
-        if terms.is_empty() {
-            return Err(official_error.unwrap_or_else(|| anyhow::anyhow!("请配置当前账号的知乎 Access Secret，或添加擅长领域后获取公开推荐")));
-        }
-        let (_, token, _) = account_client(state).await?;
-        discover_questions_inner(state, &client, &job, &account, &token, terms, String::new()).await
-    }.await;
+    }
+    if has_notifications { return; }
+    let (token, client, terms) = {
+        let db = state.db.lock().await;
+        if ensure_current_session(&db.conn, &session).is_err() { return; }
+        let Ok(terms) = load_terms(&db.conn) else { return; };
+        if terms.is_empty() { return; }
+        let Ok((_, token)) = account_identity(&db.conn) else { return; };
+        let Ok(client) = state.zhihu_client(&db) else { return; };
+        (token, client, terms)
+    };
+    let job = job_start(state, "discover_questions", None, "按领域查找公开问题").await;
+    let result = discover_questions_inner(state, &client, &job, &account, &token, terms, String::new()).await;
     match result {
         Ok(message) => job_end(state, &job, true, &message).await,
         Err(error) => job_end(state, &job, false, &format!("同步问题未完成：{error}")).await,
     }
 }
 
-fn ensure_current_session(conn: &rusqlite::Connection, session: &str) -> Result<()> {
+pub(crate) fn ensure_current_session(conn: &rusqlite::Connection, session: &str) -> Result<()> {
     let active: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM active_account WHERE oauth_session=?1)",
         [session], |row| row.get(0))?;
     anyhow::ensure!(active, "知乎账号已切换");
@@ -735,13 +747,14 @@ async fn sync_recommended_questions(state: &AppState, job: &str, session: &str, 
     Ok(format!("已同步知乎推荐，新增 {added} 个问题"))
 }
 
-async fn run_sync_window(state: &crate::state::Shared, days: Option<i64>) -> Result<SyncReport> {
-    let job = job_start(state, "sync", None, "正在连接知乎").await;
-    let result = sync_inner(state, &job, days, false, None).await;
+async fn finish_notification_sync(
+    state: &crate::state::Shared, job: &str, days: Option<i64>, select_only: bool, session: &str,
+) -> Result<SyncReport> {
+    let result = sync_inner(state, job, days, select_only, session).await;
     match &result {
-        Ok(r) => job_end(state, &job, true, &r.message).await,
+        Ok(r) => job_end(state, job, true, &r.message).await,
         Err(e) => {
-            job_end(state, &job, false, &format!("{e}")).await;
+            job_end(state, job, false, &format!("通知未同步：{e}")).await;
             tracing::error!(target: "sync", job_id = %job, "通知同步失败：{e:#}");
         }
     }
@@ -753,7 +766,7 @@ async fn sync_inner(
     job: &str,
     days: Option<i64>,
     select_only: bool,
-    expected_session: Option<&str>,
+    expected_session: &str,
 ) -> Result<SyncReport> {
     job_step(
         state,
@@ -767,15 +780,32 @@ async fn sync_inner(
         },
     )
     .await;
-    let (account_id, token, client) = account_client(state).await?;
-    if let Some(session) = expected_session {
+    let profile: String = state.db.lock().await.conn.query_row(
+        "SELECT notification_profile FROM active_account WHERE oauth_session=?1", [expected_session], |r| r.get(0),
+    ).optional()?.ok_or_else(|| anyhow::anyhow!("知乎账号已切换，请重试"))?;
+    if profile.is_empty() { state.zhurl.refresh(state, expected_session).await?; }
+    let (account_id, token, client) = {
         let db = state.db.lock().await;
-        ensure_current_session(&db.conn, session)?;
-    }
-    client.require_web_session()?;
-    let batch = match days {
-        Some(days) => client.fetch_invites_since(days).await?,
-        None => client.fetch_invites(20).await?,
+        ensure_current_session(&db.conn, expected_session)?;
+        let (account_id, token) = account_identity(&db.conn)?;
+        (account_id, token, state.zhihu_client(&db)?)
+    };
+    let batch = if profile.is_empty() {
+        client.require_web_session()?;
+        client.fetch_notifications(days,None).await?
+    } else {
+        match client.fetch_notifications(days, Some((state, expected_session, &profile, &account_id))).await {
+            Ok(batch) => batch,
+            Err(error) => {
+                if state.zhurl.refresh(state, expected_session).await.is_err() { return Err(error); }
+                let fallback = {
+                    let db = state.db.lock().await;
+                    ensure_current_session(&db.conn, expected_session)?;
+                    state.zhihu_client(&db)?
+                };
+                fallback.fetch_notifications(days,None).await?
+            }
+        }
     };
     let received = batch.received;
     let raws = batch.questions;
@@ -796,10 +826,7 @@ async fn sync_inner(
     let (added, selected_ids) = {
         let mut db = state.db.lock().await;
         let tx = db.conn.transaction()?;
-        if let Some(session) = expected_session {
-            ensure_current_session(&tx, session)?;
-        }
-        anyhow::ensure!(account_identity(&tx)?.0 == account_id, "知乎账号已切换，请重试");
+        ensure_current_session(&tx, expected_session)?;
         let terms = load_terms(&tx)?;
         let mut inserted = Vec::new();
         for rq in &raws {

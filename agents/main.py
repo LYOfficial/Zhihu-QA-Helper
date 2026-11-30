@@ -6,13 +6,14 @@
   3. /v1/research  检索资料 → 取图 → 起草 → 逐条核疑
   4. /v1/test      验证模型 API 连通性
 
-只用标准库（http.server + urllib），随软件启动，用户无需 pip install。
+安装包内置 Python 依赖，随软件启动。
 默认监听 127.0.0.1:8788，只接受本机请求。
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import re
@@ -74,7 +75,7 @@ def _retain_examples(samples: list[dict]) -> list[dict]:
     articles = [sample for sample in samples if sample.get("kind") != "answer"]
     ordered = answers[:10] + articles[:6] + answers[10:] + articles[6:]
     for sample in ordered:
-        text = research.clean_sample(sample.get("text") or "")
+        text = sample["text"] if sample.get("plainText") else research.clean_sample(sample.get("text") or "")
         if len(text) < 100 or text[:160] in seen:
             continue
         seen.add(text[:160])
@@ -108,13 +109,13 @@ def prepare_profile(payload):
     if "notes" in payload:
         return {"blocks": profile_blocks(payload["notes"], budget)}
     parts, examples = [], []
-    has_text = False
+    sample_size = 0
     for sample in payload["samples"]:
-        text = research.clean_sample(sample.get("text") or "")
-        has_text = has_text or bool(text)
+        text = sample["text"] if sample.get("plainText") else research.clean_sample(sample.get("text") or "")
+        if not text.strip():
+            continue
+        sample_size += 1
         full = bool(sample.get("full"))
-        if full and not text:
-            raise llm.LLMError("代表作没有可读的正文")
         title = str(sample.get("title") or "无标题")
         metrics = "赞同 " + str(sample.get("voteups") if sample.get("voteups") is not None else "未知")
         if sample.get("favorites") is not None:
@@ -129,9 +130,9 @@ def prepare_profile(payload):
             parts.append(f"{header}｜摘录\n{text[:240]}")
             if not sample.get("summaryOnly"):
                 examples.append({**sample, "text":text[:240]})
-    if not has_text:
-        raise llm.LLMError("只取得作品标题，暂时没有可研读的内容")
-    return {"blocks": profile_blocks(parts, budget), "examples": _retain_examples(examples)}
+    if not sample_size:
+        raise llm.LLMError("没有可供研读的正文或摘录，请检查知乎连接后重试")
+    return {"blocks": profile_blocks(parts, budget), "examples": _retain_examples(examples), "sampleSize": sample_size}
 
 
 def profile_step(payload, operation):
@@ -668,7 +669,18 @@ class Handler(BaseHTTPRequestHandler):
 
         route = self.path.rstrip("/")
         try:
-            if route == "/v1/test":
+            if route.startswith("/v1/notification-browser/"):
+                key = os.environ.get("ZHIHU_QA_NOTIFICATION_KEY")
+                if not key or not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + key):
+                    self._send(403, {"ok": False, "error": "通知连接无效"})
+                    return
+                try:
+                    self._send(200, self.server.notification_browser.call(route.rsplit("/",1)[-1], payload))
+                except ValueError as error:
+                    self._send(200, {"ok": False, "error": str(error)})
+                except Exception:
+                    self._send(200, {"ok": False, "error": "无法读取知乎网页，请关闭扫码窗口后重试"})
+            elif route == "/v1/test":
                 self._send(200, llm.test_model(payload))
             elif route == "/v1/profile/prepare":
                 self._send(200, prepare_profile(payload))
@@ -740,6 +752,8 @@ def main():
     os.makedirs(DATA_DIR, exist_ok=True)
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    from notification_browser import NotificationBrowser
+    srv.notification_browser = NotificationBrowser(DATA_DIR)
     sys.stderr.write(f"[agent] 智能体已启动 → http://127.0.0.1:{args.port}（data: {DATA_DIR}）\n")
     sys.stderr.flush()
     try:

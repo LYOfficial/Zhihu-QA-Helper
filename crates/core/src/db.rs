@@ -22,11 +22,16 @@ CREATE TABLE IF NOT EXISTS account (
   expires_at    TEXT,
   oauth_session TEXT NOT NULL DEFAULT '',
   oauth_expires_at INTEGER NOT NULL DEFAULT 0,
+  login_notifications_checked INTEGER NOT NULL DEFAULT 0,
+  notification_profile TEXT NOT NULL DEFAULT '',
   updated_at    TEXT NOT NULL DEFAULT ''
 );
 
 CREATE VIEW IF NOT EXISTS active_account AS SELECT * FROM account
 WHERE id=1 AND zhihu_id<>'' AND oauth_session<>'' AND oauth_expires_at > unixepoch();
+
+CREATE TABLE IF NOT EXISTS onboarding_finished (account_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY CHECK (id=1), stamp TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS profile_meta (
   id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -313,6 +318,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_column("account", "oauth_expires_at") {
         conn.execute("ALTER TABLE account ADD COLUMN oauth_expires_at INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    if !has_column("account", "login_notifications_checked") {
+        conn.execute("ALTER TABLE account ADD COLUMN login_notifications_checked INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !has_column("account", "notification_profile") {
+        conn.execute("ALTER TABLE account ADD COLUMN notification_profile TEXT NOT NULL DEFAULT ''", [])?;
+    }
     if !has_column("drafts", "warnings") {
         conn.execute(
             "ALTER TABLE drafts ADD COLUMN warnings TEXT NOT NULL DEFAULT '[]'",
@@ -361,7 +372,6 @@ fn migrate(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS answer_history_progress (
             account_id TEXT PRIMARY KEY, next_offset INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS onboarding_finished (account_id TEXT PRIMARY KEY);
          CREATE INDEX IF NOT EXISTS idx_q_zhihu_question ON questions(question_id);",
     )?;
     if !has_column("questions", "fit_evaluated") {

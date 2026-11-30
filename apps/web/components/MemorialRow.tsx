@@ -40,7 +40,7 @@ export default function MemorialRow({ q, sort, onDismiss, onRestore, restoreDisa
         <dl className="detail-metrics">
           <dt>契合度</dt><dd>{fit ?? "待评分"}</dd>
           <dt>答题分</dt><dd>{opportunity === null ? q.metricsError || "待补齐" : `${formatMetric(opportunity)} · ${opportunityLevel(opportunity).label}`}</dd>
-          <dt>回答 / 关注</dt><dd>{formatMetric(metrics?.answers ?? q.answerCount)} / {formatMetric(metrics?.followers ?? q.followerCount)}</dd>
+          <dt>回答 / 关注</dt><dd>{formatMetric(metrics?.answers ?? (q.answerCount || null))} / {formatMetric(metrics?.followers ?? (q.followerCount || null))}</dd>
           <dt>浏览 / 缺口值</dt><dd>{formatMetric(metrics?.views ?? null)} / {metrics?.answers === 0 ? "无回答" : formatMetric(metrics?.views != null && metrics.answers ? metrics.views / metrics.answers : null)}</dd>
           {q.hasDraft && <><dt>草稿</dt><dd>{q.wordCount} 字 · {q.imageCount} 张配图</dd></>}
         </dl>

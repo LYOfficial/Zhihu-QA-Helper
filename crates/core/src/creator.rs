@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::{
     api::R,
     models::now_iso,
-    state::{zhihu_client_from_db, AppState, Shared, ZhihuOpenSettings},
+    state::{AppState, Shared, ZhihuOpenSettings},
     tasks::{account_client, account_identity, job_end, job_start, job_step, IS_ANSWERED},
     zhihu::{
         as_str, count_field, is_content_id, parse_shared_link, strip_html, SharedLink, ZhihuClient,
@@ -171,7 +171,7 @@ pub(crate) async fn start_answer_sync(st: &Shared, expected: Option<&str>) -> Re
         let access_secret = settings
             .profile_enabled(&account)
             .then_some(settings.secret);
-        (account, token, zhihu_client_from_db(&db)?, access_secret)
+        (account, token, st.zhihu_client(&db)?, access_secret)
     };
     let job = job_start(st, ANSWER_SYNC, None, "正在读取知乎作答").await;
     let state = st.clone();
@@ -185,7 +185,7 @@ pub(crate) async fn start_answer_sync(st: &Shared, expected: Option<&str>) -> Re
                 &token,
                 &client,
                 access_secret.as_deref(),
-                None,
+                CatalogRequest::History,
             )
             .await?;
             let mut db = state.db.lock().await;
@@ -243,7 +243,7 @@ fn parse_open_answer(row: &Value) -> Result<CreatorAnswer> {
         created_time: count_field(row, &["CreatedAt"]).filter(|time| *time > 0),
         updated_time: None,
         metrics: AnswerMetrics {
-            reads: None,
+            reads: count_field(row, &["ReadCount", "ViewCount"]),
             votes: count_field(row, &["LikeCount"]),
             comments: count_field(row, &["CommentCount"]),
             favorites: count_field(row, &["FavoriteCount"]),
@@ -277,8 +277,8 @@ fn parse_member_answer(row: &Value) -> Result<CreatorAnswer> {
             votes: count_field(row, &["voteup_count"]),
             favorites: count_field(row, &["favlists_count", "collect_count"]),
             comments: count_field(row, &["comment_count"]),
-            reads: None,
-            likes: None,
+            reads: count_field(row, &["visited_count", "read_count"]),
+            likes: count_field(row, &["like_count"]),
         },
     })
 }
@@ -367,6 +367,11 @@ where
     }
 }
 
+pub(crate) enum CatalogRequest {
+    History,
+    Profile(Option<usize>),
+}
+
 pub(crate) async fn answer_catalog(
     st: &AppState,
     job: &str,
@@ -374,13 +379,22 @@ pub(crate) async fn answer_catalog(
     token: &str,
     client: &ZhihuClient,
     secret: Option<&str>,
-    limit: Option<usize>,
+    request: CatalogRequest,
 ) -> Result<(Vec<CreatorAnswer>, bool)> {
     let mut sources = Vec::new();
+    let creator = client.require_web_session().is_ok();
+    let history = matches!(request, CatalogRequest::History);
+    let limit = match request {
+        CatalogRequest::History => None,
+        CatalogRequest::Profile(limit) => limit,
+    };
+    if history && creator {
+        sources.push(CatalogSource::Creator);
+    }
     if let Some(secret) = secret {
         sources.push(CatalogSource::Open(secret));
     }
-    if client.require_web_session().is_ok() {
+    if !history && creator {
         sources.push(CatalogSource::Creator);
     }
     sources.push(CatalogSource::Member(token));
@@ -558,7 +572,7 @@ pub(crate) async fn get_answer(State(st): State<Shared>, Path(id): Path<String>)
         let secret = settings
             .profile_enabled(&account)
             .then_some(settings.secret);
-        (account, updated, zhihu_client_from_db(&db)?, secret, content)
+        (account, updated, st.zhihu_client(&db)?, secret, content)
     };
     if !is_content_id(&id) {
         return Err(anyhow!("无效的回答编号").into());
@@ -713,7 +727,7 @@ async fn refresh_question_metrics(
             let (metrics, error) = match result {
                 Ok((question, _, _)) => (
                     question.metrics.filter(|m| {
-                        m.views.is_some() && m.answers.is_some() && m.followers.is_some()
+                        m.views.is_some() || m.answers.is_some() || m.followers.is_some()
                     }),
                     "知乎未返回完整的浏览、回答或关注数据",
                 ),
@@ -723,6 +737,12 @@ async fn refresh_question_metrics(
                     let reason =
                         if message.starts_with("HTTP 404") || message.starts_with("HTTP 410") {
                             "知乎原问题暂不可访问"
+                        } else if message.contains("扫码") || message.contains("要求登录") {
+                            transient_failures += 1;
+                            "知乎网页登录需要验证，请在设置的使用引导中重新扫码"
+                        } else if message.starts_with("HTTP 429") {
+                            transient_failures += 1;
+                            "知乎暂时限制了请求频率，请稍后刷新"
                         } else {
                             transient_failures += 1;
                             "暂时无法读取知乎原题，可稍后重试"
@@ -743,7 +763,9 @@ async fn refresh_question_metrics(
             }
             if let Some(metrics) = metrics {
                 db.conn.execute(
-                    "UPDATE questions SET question_id=?1, metrics=?3, answer_count=?4, follower_count=?5,
+                    "UPDATE questions SET question_id=?1,
+                        metrics=json_patch(COALESCE(metrics,json_object('answers',NULLIF(answer_count,0),'followers',NULLIF(follower_count,0))),json_patch('{}',?3)),
+                        answer_count=COALESCE(?4,answer_count), follower_count=COALESCE(?5,follower_count),
                         metrics_attempted_at=?6, metrics_error=''
                      WHERE question_id=?1 OR id IN (SELECT value FROM json_each(?2))",
                     params![question_id, local_ids, serde_json::to_string(&metrics)?, metrics.answers, metrics.followers, metrics.synced_at],
@@ -784,7 +806,7 @@ async fn refresh_question_metrics(
         last_error.unwrap_or("知乎未返回问题数据")
     );
     Ok(if updated == targets.len() {
-        format!("已更新 {updated} 个问题的机会数据")
+        format!("已更新 {updated} 个问题的可用数据")
     } else {
         format!(
             "已更新 {updated} 个问题，{} 个未更新，可稍后重试",

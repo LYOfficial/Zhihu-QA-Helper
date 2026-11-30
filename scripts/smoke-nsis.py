@@ -40,6 +40,8 @@ def request(path, data=None):
 def test_nsis(extracted, screenshots, live_search, live_sources):
     desktop = extracted / "zhihu-qa-helper.exe"
     assert desktop.is_file() and (extracted / "runtime/web/index.html").is_file()
+    if not (extracted / "runtime/installation-id").is_file():
+        subprocess.run([str(extracted / "runtime/zhihu-qa-core.exe"), "--mark-installation"], check=True)
     old = None
     try:
         old = ThreadingHTTPServer(("127.0.0.1", 8787), LegacyCore)

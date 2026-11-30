@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
@@ -54,7 +55,7 @@ def model(cfg, messages, **kwargs):
 
 
 def seed(data):
-    with sqlite3.connect(data / "zhihu-qa.db") as conn:
+    with closing(sqlite3.connect(data / "zhihu-qa.db")) as conn, conn:
         conn.execute("UPDATE settings SET auto_sync=0")
         conn.execute("""INSERT INTO account(id,zhihu_id,name,url_token,oauth_session,oauth_expires_at)
             VALUES(1,'fixture-account','测试账号','fixture-member','fixture-session',unixepoch()+3600)""")
@@ -163,15 +164,50 @@ def run_test(app, ui):
             assert hosts.index("developer.zhihu.com") < hosts.index("www.zhihu.com"), hosts
         else:
             assert "developer.zhihu.com" not in hosts, hosts
+    def analyze(depth):
+        job = app.request("/profile/analyze", "POST", {"depth": depth, "confirmed": depth == "full"})["jobId"]
+        return smoke.wait_for(lambda: (r if (r := app.request("/jobs/" + job))["state"] != "running" else None), 100)
+
+    # 模拟目录有摘录但详情不可用、仅有截断缓存以及只有图片的代表作。
+    with closing(sqlite3.connect(app.directory / "zhihu-qa.db")) as conn, conn:
+        conn.execute("UPDATE creator_answers SET content=NULL, excerpt=? WHERE answer_id='23'", ("摘" * 225,))
+        conn.execute("UPDATE creator_answers SET content='<figure><img src=x></figure>', excerpt='' WHERE answer_id='0'")
+        conn.execute("UPDATE creator_answers SET truncated=1, excerpt='', content='<p>仅部分正文</p>' WHERE answer_id='1'")
+    for depth, full in [("medium", 5), ("deep", 10), ("full", 50)]:
+        end = analyze(depth)
+        assert end["state"] == "done", end
+        rows = {int(r["title"].split()[-1]): r for r in batches[-1]}
+        assert not rows[23]["full"] and rows[23]["text"] == "摘" * 225
+        assert not rows[1]["full"] and rows[1]["text"] == "仅部分正文"
+        assert 0 not in rows and len(rows) == len(batches[-1])
+        deep = sorted(i for i, row in rows.items() if row["full"])
+        assert len(deep) == full
+        if depth == "full":
+            for group in range(5):
+                expected = [i for i in range(group, TOTAL, 5) if i not in {0, 1, 23}][:10]
+                assert [i for i in deep if i % 5 == group] == expected
+            assert len(rows) == 300
+        else:
+            assert deep == list(range(2, 2 + full))
+        profile = app.request("/profile")
+        assert profile["sampleSize"] == len(rows) and any("全文不可读" in e for e in profile["evidence"])
+
+    with closing(sqlite3.connect(app.directory / "zhihu-qa.db")) as conn, conn:
+        conn.execute("UPDATE creator_answers SET content=NULL")
+    OfflineProxy.hosts.clear()
+    end = analyze("full")
+    assert end["state"] == "done", end
+    assert len(batches[-1]) == 250 and not any(r["full"] for r in batches[-1])
+    assert 0 < len(OfflineProxy.hosts) <= 205, len(OfflineProxy.hosts)
     saved = app.request("/profile")
-    with sqlite3.connect(app.directory / "zhihu-qa.db") as conn:
-        conn.execute("UPDATE creator_answers SET truncated=1 WHERE answer_id='23'")
-    job = app.request("/profile/analyze", "POST", {"depth": "medium"})["jobId"]
-    failed = smoke.wait_for(lambda: (r if (r := app.request("/jobs/" + job))["state"] != "running" else None))
-    assert failed["state"] == "failed" and "完整正文" in failed["message"]
+    assert any("仅依据摘录" in e for e in saved["evidence"])
+    with closing(sqlite3.connect(app.directory / "zhihu-qa.db")) as conn, conn:
+        conn.execute("UPDATE creator_answers SET excerpt='',content=NULL")
+    failed = analyze("medium")
+    assert failed["state"] == "failed" and "正文或摘录" in failed["message"]
     assert app.request("/profile") == saved
     print(
-        "PASS: link retained without details, title completion, full confirmation, four depths, all titles and long text"
+        "PASS: four depths, same-domain replacements, excerpts without full bodies, empty materials preserve prior profile"
     )
 
 

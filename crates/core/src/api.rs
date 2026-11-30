@@ -40,10 +40,11 @@ where
 pub(crate) type R = Result<Json<Value>, ApiError>;
 
 pub fn router(state: Shared) -> Router {
-    let api = Router::new()
+    Router::new()
         .route("/health", get(health))
         .route("/session", get(get_session))
         .route("/session/onboarding/finish", post(finish_onboarding))
+        .route("/session/notifications/connect", post(crate::notification_login::start))
         .route("/open-url", post(open_external))
         .route("/session/oauth/start", post(crate::oauth::start))
         .route("/session/oauth/poll", post(crate::oauth::poll))
@@ -97,8 +98,7 @@ pub fn router(state: Shared) -> Router {
         .route("/events", get(list_events))
         .route("/stats/overview", get(stats_overview))
         .route("/stats/series", get(stats_series))
-        .with_state(state);
-    Router::new().nest("/api", api)
+        .with_state(state)
 }
 
 // ---------------- 基础 ----------------
@@ -132,7 +132,7 @@ async fn get_session(State(st): State<Shared>) -> R {
     let db = st.db.lock().await;
     let row = db.conn.query_row(
         "SELECT zhihu_id, name, url_token, avatar_url, headline, answer_count, articles_count,
-         follower_count, oauth_expires_at, updated_at, cookie<>'' FROM active_account",
+         follower_count, oauth_expires_at, updated_at FROM active_account",
         [],
         |r| Ok((ZhihuUser {
             id: r.get(0)?,
@@ -143,17 +143,16 @@ async fn get_session(State(st): State<Shared>) -> R {
             answer_count: r.get(5)?,
             articles_count: r.get(6)?,
             follower_count: r.get(7)?,
-        }, r.get::<_, i64>(8)?, r.get::<_, String>(9)?, r.get::<_, bool>(10)?)),
+        }, r.get::<_, i64>(8)?, r.get::<_, String>(9)?)),
     ).optional()?;
     let logged_in = row.is_some();
-    let (user, expires_at, last_sync_at, can_sync_notifications) = match row {
-        Some((user, expires, updated, can_sync)) => (
+    let (user, expires_at, last_sync_at) = match row {
+        Some((user, expires, updated)) => (
             Some(user),
             chrono::DateTime::from_timestamp(expires, 0).map(|time| time.to_rfc3339()),
             Some(updated),
-            can_sync,
         ),
-        None => (None, None, None, false),
+        None => (None, None, None),
     };
 
     Ok(Json(json!(Session {
@@ -162,13 +161,17 @@ async fn get_session(State(st): State<Shared>) -> R {
         user,
         expires_at,
         last_sync_at,
-        can_sync_notifications,
+        notification_linked: crate::notification_login::linked(&db.conn)?,
+        can_sync_notifications: st.zhurl.can_read(&db)?,
         can_sync_answers: logged_in,
     })))
 }
 
 async fn finish_onboarding(State(st): State<Shared>) -> R {
     let db = st.db.lock().await;
+    if !crate::notification_login::linked(&db.conn)? {
+        return Err(anyhow::anyhow!("请先用当前知乎账号扫码连接邀请通知").into());
+    }
     db.conn.execute(
         "INSERT OR IGNORE INTO onboarding_finished SELECT zhihu_id FROM active_account", [],
     )?;
@@ -568,17 +571,15 @@ async fn get_question(State(st): State<Shared>, Path(id): Path<String>) -> R {
 }
 
 async fn sync_now(State(st): State<Shared>) -> R {
-    crate::tasks::account_client(&st).await?.2.require_web_session()?;
-    let job_id = tasks::start_sync(&st, None, false).await;
+    let job_id = tasks::start_sync(&st, None, false).await?;
     Ok(Json(
         json!({ "ok": true, "jobId": job_id, "message": "开始同步知乎通知" }),
     ))
 }
 
 async fn sync_recent_now(State(st): State<Shared>, body: Option<Json<Value>>) -> R {
-    crate::tasks::account_client(&st).await?.2.require_web_session()?;
     let select_only = body.as_ref().and_then(|body| body.get("selectOnly")).and_then(Value::as_bool).unwrap_or(false);
-    let job_id = tasks::start_sync(&st, Some(3), select_only).await;
+    let job_id = tasks::start_sync(&st, Some(3), select_only).await?;
     Ok(Json(
         json!({ "ok": true, "jobId": job_id, "message": "开始同步最近 3 天的邀请与推荐" }),
     ))

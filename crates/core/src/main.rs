@@ -7,13 +7,16 @@ mod api;
 mod creator;
 mod db;
 mod models;
+mod notification_login;
 mod oauth;
 mod profile;
 mod scheduler;
+mod service;
 mod state;
 mod tasks;
 mod zhihu;
 mod zhihu_open;
+mod zhurl_session;
 
 use anyhow::Result;
 use axum::http::{header, HeaderValue, Method};
@@ -30,6 +33,7 @@ impl Drop for AgentGuard {
     fn drop(&mut self) {
         if let Some(c) = self.0.as_mut() {
             let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }
@@ -65,6 +69,7 @@ fn spawn_agent(
     port: u16,
     data_dir: &std::path::Path,
     runtime: Option<&std::path::Path>,
+    notification_key: &str,
 ) -> AgentGuard {
     let mut cmd = if let Some(runtime) = runtime {
         Command::new(runtime.join("agent").join("zhihu-qa-agent.exe"))
@@ -90,6 +95,7 @@ fn spawn_agent(
         .arg("--parent-pid")
         .arg(std::process::id().to_string())
         .env("PYTHONIOENCODING", "utf-8")
+        .env("ZHIHU_QA_NOTIFICATION_KEY", notification_key)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
@@ -111,35 +117,38 @@ fn spawn_agent(
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mark-installation")) {
+        let path = std::env::current_exe()?.with_file_name("installation-id");
+        std::fs::write(path, uuid::Uuid::new_v4().to_string())?;
+        return Ok(());
+    }
     let _ = dotenv_lite();
 
     let data_dir = db::resolve_data_dir();
     std::fs::create_dir_all(data_dir.join("logs")).ok();
 
     // 日志：控制台 + 文件
-    let file_appender = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join("logs").join("core.log"))
-        .ok();
+    let log_path = data_dir.join("logs").join("core.log");
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,zhihu_qa_core=debug"));
 
-    if let Some(f) = file_appender {
+    {
         use tracing_subscriber::prelude::*;
-        let shared = SharedFile(std::sync::Arc::new(std::sync::Mutex::new(f)));
         let layer_file = tracing_subscriber::fmt::layer()
             .with_ansi(false)
-            .with_writer(move || shared.clone());
+            .with_writer(move || -> Box<dyn Write> {
+                match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                    Ok(file) => Box::new(file),
+                    Err(_) => Box::new(std::io::sink()),
+                }
+            });
         tracing_subscriber::registry()
             .with(filter)
             .with(layer_file)
             .with(tracing_subscriber::fmt::layer())
             .init();
-    } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
     let port: u16 = std::env::var("ZHIHU_QA_PORT")
@@ -175,25 +184,10 @@ async fn main() -> Result<()> {
         tracing::error!(path = %index.display(), "缺少安装版前端，请重新安装");
         anyhow::bail!("缺少安装版前端");
     }
-    let agent_port: u16 = std::env::var("ZHIHU_QA_AGENT_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(free_port);
-
-    let database = db::Db::open(&data_dir)?;
-    let state = state::AppState::new(database, data_dir.clone(), agent_port);
-
-    let _agent = spawn_agent(agent_port, &data_dir, runtime.as_deref());
-    tasks::recover_stale_jobs(&state).await;
-    scheduler::spawn(state.clone());
-    let bootstrap_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        tasks::sync_after_login(&bootstrap_state, None).await;
-    });
+    let (routes, host) = service::start(data_dir.clone(), runtime).await?;
 
     // 静态前端：优先 apps/web/.build（next export 的产物），否则给一个提示页
-    let mut app = api::router(state.clone()).layer(
+    let mut app = routes.layer(
         CorsLayer::new()
             .allow_origin([
                 "http://localhost:31873".parse::<HeaderValue>().unwrap(),
@@ -251,6 +245,7 @@ async fn main() -> Result<()> {
     } else {
         axum::serve(listener, app).await?;
     }
+    tokio::task::spawn_blocking(move || host.stop()).await?;
     Ok(())
 }
 
@@ -297,21 +292,4 @@ fn dotenv_lite() -> Option<()> {
         }
     }
     Some(())
-}
-
-#[derive(Clone)]
-struct SharedFile(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
-impl Write for SharedFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.0.lock() {
-            Ok(mut f) => f.write(buf),
-            Err(_) => Ok(buf.len()),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self.0.lock() {
-            Ok(mut f) => f.flush(),
-            Err(_) => Ok(()),
-        }
-    }
 }

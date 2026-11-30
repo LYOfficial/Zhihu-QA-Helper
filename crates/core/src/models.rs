@@ -38,6 +38,7 @@ pub struct Session {
     pub expires_at: Option<String>,
     pub last_sync_at: Option<String>,
     pub can_sync_notifications: bool,
+    pub notification_linked: bool,
     pub can_sync_answers: bool,
 }
 

@@ -21,6 +21,8 @@ pub struct AppState {
     pub profile_start_lock: Mutex<()>,
     pub discovery_lock: Mutex<()>,
     pub login_sync_session: Mutex<String>,
+    pub zhurl: crate::zhurl_session::ZhurlSession,
+    pub notification_link: Mutex<Option<crate::notification_login::Pending>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -62,6 +64,8 @@ impl AppState {
             profile_start_lock: Mutex::new(()),
             discovery_lock: Mutex::new(()),
             login_sync_session: Mutex::new(String::new()),
+            zhurl: Default::default(),
+            notification_link: Mutex::new(None),
         })
     }
 }
@@ -71,12 +75,14 @@ impl AppState {
 pub struct AgentBridge {
     pub port: u16,
     pub http: reqwest::Client,
+    pub notification_key: String,
 }
 
 impl AgentBridge {
     pub fn new(port: u16) -> Self {
         Self {
             port,
+            notification_key: uuid::Uuid::new_v4().to_string(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
@@ -101,6 +107,9 @@ impl AgentBridge {
 
     pub async fn post(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
         let mut request = self.http.post(format!("{}{}", self.base(), path));
+        if path.starts_with("/v1/notification-browser/") {
+            request = request.bearer_auth(&self.notification_key);
+        }
         if path == "/v1/profile" || path.starts_with("/v1/profile/") {
             request = request.timeout(std::time::Duration::from_secs(600));
         }
@@ -139,21 +148,17 @@ impl AgentBridge {
     }
 }
 
-pub fn zhihu_client_from_db(db: &Db) -> anyhow::Result<ZhihuClient> {
-    let (cookie, sign_mode) = {
-        let cookie: String = db
-            .conn
-            .query_row("SELECT cookie FROM active_account", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .unwrap_or_default();
-        let mode: String = db
-            .conn
-            .query_row("SELECT sign_mode FROM settings WHERE id = 1", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .unwrap_or_else(|_| "auto".into());
-        (cookie, mode)
-    };
-    ZhihuClient::new(cookie, crate::zhihu::SignMode::from_str(&sign_mode))
+impl AppState {
+    pub fn zhihu_client(&self, db: &Db) -> anyhow::Result<ZhihuClient> {
+        let (cookie, profile, account) = db.conn.query_row("SELECT oauth_session, cookie, notification_profile, zhihu_id FROM active_account", [], |row| {
+            let session: String = row.get(0)?;
+            Ok((self.zhurl.cookie(&session).unwrap_or(row.get::<_, String>(1)?), row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        }).optional()?.unwrap_or_default();
+        let mode = crate::tasks::load_settings(db).sign_mode;
+        let mut client = ZhihuClient::new(cookie, crate::zhihu::SignMode::from_str(&mode))?;
+        if !profile.is_empty() {
+            client.browser = Some(crate::zhihu::BrowserSession { agent: self.agent.clone(), profile, account });
+        }
+        Ok(client)
+    }
 }

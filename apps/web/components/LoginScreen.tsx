@@ -2,14 +2,16 @@
 
 import React from "react";
 import { api, toast } from "@/lib/api";
-import { IconExternal, Spinner } from "./ui";
+import { ElapsedTime, IconExternal, Spinner } from "./ui";
 
 export default function LoginScreen({
   onSuccess,
 }: {
   onSuccess: () => void;
 }) {
-  const [waiting, setWaiting] = React.useState(false);
+  const [phase, setPhase] = React.useState<"idle" | "pending" | "exchanging" | "complete">("idle");
+  const [startedAt, setStartedAt] = React.useState(0);
+  const waiting = phase === "pending" || phase === "exchanging";
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
 
@@ -21,21 +23,20 @@ export default function LoginScreen({
       try {
         const { status } = await api.post<{ status: string }>("/api/session/oauth/poll");
         if (!active) return;
-        if (status === "pending") {
+        if (status === "pending" || status === "exchanging") {
+          setPhase(status);
           setError("");
           timer = setTimeout(poll, 1500);
           return;
         }
-        setWaiting(false);
         if (status === "complete") {
+          setPhase("complete");
           toast("知乎授权成功", "ok");
           onSuccess();
-        } else if (status === "cancelled") {
-          setError("已取消知乎授权，可重新登录。");
-        } else if (status === "expired") {
-          setError("授权等待已结束，请重新发起登录。");
         } else {
-          setError("知乎授权或账号验证失败，请重试。");
+          setPhase("idle");
+          setError(status === "cancelled" ? "已取消知乎授权，可重新登录。" :
+            status === "expired" ? "授权等待已结束，请重新发起登录。" : "知乎授权或账号验证失败，请重试。");
         }
       } catch (e) {
         if (!active) return;
@@ -52,10 +53,11 @@ export default function LoginScreen({
 
   async function authorize() {
     setBusy(true);
+    setStartedAt(Date.now());
     setError("");
     try {
       await api.post("/api/session/oauth/start");
-      setWaiting(true);
+      setPhase("pending");
     } catch (e) {
       setError(e instanceof Error ? e.message : "无法打开知乎授权页。");
     } finally {
@@ -64,7 +66,7 @@ export default function LoginScreen({
   }
 
   async function cancel() {
-    setWaiting(false);
+    setPhase("idle");
     setBusy(true);
     setError("");
     try {
@@ -86,16 +88,19 @@ export default function LoginScreen({
         <p>发现值得回答的问题，查资料，写初稿。</p>
       </div>
       <div className="login-card">
-        {waiting ? (
+        {phase !== "idle" ? (
           <>
-            <div className="login-waiting" role="status">
-              <Spinner /> 请在浏览器完成知乎授权
+            <div className="login-waiting">
+              <Spinner /><span role="status">{phase === "complete" ? "登录成功，正在进入助手…" :
+                phase === "exchanging" ? "已收到知乎授权，正在验证账号…" : "请在浏览器完成知乎授权"}</span>
+              <ElapsedTime since={startedAt} />
             </div>
-            <button className="btn btn-block" onClick={cancel}>取消授权等待</button>
+            {phase === "complete" ? <button className="btn btn-block" onClick={onSuccess}>重新读取登录状态</button> :
+              <button className="btn btn-block" onClick={cancel}>取消授权等待</button>}
           </>
         ) : (
           <button className="btn btn-primary btn-block" disabled={busy} onClick={authorize}>
-            {busy ? <Spinner /> : <IconExternal size={16} />} 使用知乎账号登录
+            {busy ? <Spinner /> : <IconExternal size={16} />} {busy ? "正在处理，请稍候…" : "使用知乎账号登录"}
           </button>
         )}
         {error && <div className="login-err" role="alert">{error}</div>}

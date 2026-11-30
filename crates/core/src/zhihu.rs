@@ -43,6 +43,14 @@ pub struct ZhihuClient {
     http: Client,
     pub cookie: String,
     pub sign_mode: SignMode,
+    pub(crate) browser: Option<BrowserSession>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BrowserSession {
+    pub(crate) agent: crate::state::AgentBridge,
+    pub(crate) profile: String,
+    pub(crate) account: String,
 }
 
 impl ZhihuClient {
@@ -56,6 +64,7 @@ impl ZhihuClient {
             http,
             cookie,
             sign_mode,
+            browser: None,
         })
     }
 
@@ -154,29 +163,45 @@ impl ZhihuClient {
     }
 
     pub fn require_web_session(&self) -> Result<()> {
-        anyhow::ensure!(!self.cookie.trim().is_empty(), "知乎 OAuth 暂未开放通知和创作中心接口。可以手动导入问题或使用问题发现。");
+        anyhow::ensure!(self.browser.is_some() || !self.cookie.trim().is_empty(), crate::zhurl_session::NO_SESSION);
+        Ok(())
+    }
+
+    async fn read_data(&self, url: &str) -> Result<Value> {
+        if let Some(browser) = &self.browser {
+            let response = browser.agent.post("/v1/notification-browser/data", &serde_json::json!({
+                "profile":browser.profile, "account":browser.account, "url":url
+            })).await;
+            match response {
+                Ok(mut result) => {
+                    crate::tasks::agent_ok(&result)?;
+                    anyhow::ensure!(result["page"].is_object(), "知乎网页没有返回数据");
+                    return Ok(result["page"].take());
+                }
+                Err(error) if self.cookie.is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        self.send(reqwest::Method::GET, url, true).await
+    }
+
+    pub async fn verify_account(&self, account: &str) -> Result<()> {
+        let me = self.send(reqwest::Method::GET, "https://www.zhihu.com/api/v4/me", true).await
+            .map_err(|_| anyhow!("无法验证本机 zhurl 会话，请检查网络及知乎++登录状态后重试"))?;
+        anyhow::ensure!(me["id"].as_str() == Some(account), "知乎++与助手登录的账号不同，请在知乎++切换到同一账号后重试");
         Ok(())
     }
 
     // ---------- 通知 → 问题 ----------
 
     /// 拉取独立邀请时间线及三类 Web 通知里的「邀请回答」与「推荐回答」。
-    pub async fn fetch_invites(&self, limit: u32) -> Result<NotificationBatch> {
-        self.fetch_invites_window(limit.clamp(1, 20), None).await
-    }
-
-    /// 拉取指定天数内的邀请与推荐，首次登录时用于补齐历史通知。
-    pub async fn fetch_invites_since(&self, days: i64) -> Result<NotificationBatch> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(days.max(1));
-        self.fetch_invites_window(20, Some(cutoff.timestamp()))
-            .await
-    }
-
-    async fn fetch_invites_window(
+    pub async fn fetch_notifications(
         &self,
-        limit: u32,
-        cutoff: Option<i64>,
+        days: Option<i64>,
+        browser: Option<(&crate::state::AppState, &str, &str, &str)>,
     ) -> Result<NotificationBatch> {
+        let limit = 20;
+        let cutoff = days.map(|days| (chrono::Utc::now() - chrono::Duration::days(days.max(1))).timestamp());
         let mut out: Vec<RawQuestion> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut received = 0usize;
@@ -202,7 +227,15 @@ impl ZhihuClient {
                     break;
                 }
                 let url = next_url.clone();
-                let response = if mobile {
+                let response = if let Some((state, session, profile, account)) = browser {
+                    crate::tasks::ensure_current_session(&state.db.lock().await.conn, session)?;
+                    state.agent.post("/v1/notification-browser/page", &serde_json::json!({
+                        "profile":profile,"account":account,"url":url
+                    })).await.and_then(|mut result| {
+                        crate::tasks::agent_ok(&result)?;
+                        Ok(result["page"].take())
+                    })
+                } else if mobile {
                     self.send_mobile(&url).await
                 } else {
                     self.send(reqwest::Method::GET, &url, true).await
@@ -231,16 +264,13 @@ impl ZhihuClient {
                     break;
                 }
 
-                let mut dated_items = 0usize;
                 let mut old_items = 0usize;
                 for item in items {
                     if let Some(cutoff) = cutoff {
-                        if let Some(ts) = notification_timestamp(item) {
-                            dated_items += 1;
-                            if ts < cutoff {
-                                old_items += 1;
-                                continue;
-                            }
+                        let Some(ts) = notification_timestamp(item) else { continue; };
+                        if ts < cutoff {
+                            old_items += 1;
+                            continue;
                         }
                     }
                     if let Some(rq) = parse_notification(item, mobile) {
@@ -250,7 +280,7 @@ impl ZhihuClient {
                         }
                     }
                 }
-                if cutoff.is_some() && dated_items > 0 && old_items == dated_items {
+                if cutoff.is_some() && old_items == items.len() {
                     break;
                 }
                 if cutoff.is_none() {
@@ -271,7 +301,8 @@ impl ZhihuClient {
                     break;
                 }
                 match next {
-                    Some(url) => next_url = url,
+                    Some(url) if trusted_notification_page(&url, mobile) => next_url = url,
+                    Some(_) => return Err(anyhow!("知乎返回了无效的通知分页地址")),
                     None => {
                         tracing::warn!(target: "zhihu", "通知源 {kind} 未到底但缺少 paging.next，停止该来源翻页");
                         break;
@@ -305,7 +336,7 @@ impl ZhihuClient {
         url.path_segments_mut().map_err(|_| anyhow::anyhow!("无效的知乎地址"))?.push(url_token).push("answers");
         url.query_pairs_mut().append_pair("include", "data[*].question.id")
             .append_pair("limit", "20").append_pair("offset", &offset.to_string()).append_pair("sort_by", "created");
-        let data = self.send(reqwest::Method::GET, url.as_str(), true).await?;
+        let data = self.read_data(url.as_str()).await?;
         let entries = data["data"].as_array().ok_or_else(|| anyhow::anyhow!("没有收到回答记录"))?;
         let done = data.pointer("/paging/is_end").and_then(Value::as_bool).unwrap_or(entries.len() < 20);
         Ok((entries.clone(), done || entries.is_empty()))
@@ -313,7 +344,7 @@ impl ZhihuClient {
 
     pub async fn question_from_answer(&self, id: &str) -> Result<String> {
         let url = format!("https://www.zhihu.com/api/v4/answers/{id}?include=question.id");
-        let data = self.send(reqwest::Method::GET, &url, true).await?;
+        let data = self.read_data(&url).await?;
         let question_id = answer_question_id(&data);
         anyhow::ensure!(!question_id.is_empty(), "无法从该回答定位原问题");
         Ok(question_id)
@@ -322,7 +353,7 @@ impl ZhihuClient {
     pub async fn creator_answers_page(&self, offset: usize) -> Result<(Vec<Value>, Option<usize>)> {
         self.require_web_session()?;
         let url = format!("https://www.zhihu.com/api/v4/creators/creations/v2/answer?start=0&end=0&limit=20&offset={offset}&need_co_creation=1&sort_type=created");
-        let response = self.send(reqwest::Method::GET, &url, true).await?;
+        let response = self.read_data(&url).await?;
         let rows = response["data"].as_array().ok_or_else(|| anyhow!("知乎创作中心没有返回回答列表"))?;
         let paging = &response["paging"];
         let end = paging["is_end"].as_bool().ok_or_else(|| anyhow!("知乎创作中心没有返回分页状态"))?;
@@ -339,7 +370,7 @@ impl ZhihuClient {
     pub async fn creator_answer_content(&self, id: &str) -> Result<(String, bool)> {
         anyhow::ensure!(is_content_id(id), "无效的回答编号");
         let url = format!("https://www.zhihu.com/api/v4/answers/{id}?include=content,content_need_truncated");
-        let data = self.send(reqwest::Method::GET, &url, true).await?;
+        let data = self.read_data(&url).await?;
         anyhow::ensure!(as_str(&data, &["id"]) == id, "知乎没有返回对应的回答");
         let content = data["content"].as_str().filter(|content| !content.trim().is_empty())
             .ok_or_else(|| anyhow!("知乎未提供回答正文"))?;
@@ -352,14 +383,14 @@ impl ZhihuClient {
             ("q", topic), ("t", "general"), ("gk_version", "gz-gaokao"), ("search_source", "Filter"),
             ("limit", "12"), ("sort", "created_time"), ("time_interval", "three_months"), ("include", "data[*].object,type"),
         ]);
-        let data = self.send(reqwest::Method::GET, url.as_str(), true).await?;
+        let data = self.read_data(url.as_str()).await?;
         Ok(search_question_ids(&data))
     }
 
     pub async fn question_details(&self, id: &str, source: &str) -> Result<(RawQuestion, i64, i64)> {
         anyhow::ensure!(is_content_id(id), "无效的知乎问题编号");
         let url = format!("https://www.zhihu.com/api/v4/questions/{id}?include=detail,excerpt,created,created_time,answer_count,follower_count,visit_count,read_count,topics,author");
-        let data = self.send(reqwest::Method::GET, &url, true).await?;
+        let data = self.read_data(&url).await?;
         let title = strip_html(data["title"].as_str().unwrap_or_default());
         anyhow::ensure!(as_str(&data, &["id"]) == id && !title.trim().is_empty(), "知乎没有返回可读取的问题标题");
         let metrics = question_metrics(&data);
@@ -384,9 +415,9 @@ impl ZhihuClient {
         anyhow::ensure!(!token.is_empty(), "未获取到答主主页标识");
         let mut url = reqwest::Url::parse("https://www.zhihu.com/api/v4/members")?;
         url.path_segments_mut().unwrap().push(token).push(kind);
-        url.query_pairs_mut().append_pair("include", "data[*].excerpt,voteup_count,favlists_count,created_time,question.id,question.title")
+        url.query_pairs_mut().append_pair("include", "data[*].excerpt,voteup_count,favlists_count,comment_count,visited_count,like_count,created_time,question.id,question.title")
             .append_pair("limit", "20").append_pair("offset", &offset.to_string()).append_pair("sort_by", "created");
-        let data = self.send(reqwest::Method::GET, url.as_str(), true).await?;
+        let data = self.read_data(url.as_str()).await?;
         let rows = data["data"].as_array().ok_or_else(|| anyhow!("知乎没有返回创作列表"))?;
         let paging = &data["paging"];
         let next = match paging["is_end"].as_bool() {
@@ -480,6 +511,16 @@ fn request_path(url: &str) -> String {
 pub struct NotificationBatch {
     pub questions: Vec<RawQuestion>,
     pub received: usize,
+}
+
+fn trusted_notification_page(url: &str, mobile: bool) -> bool {
+    let (host, prefix) = if mobile {
+        ("api.zhihu.com", "/notifications/")
+    } else {
+        ("www.zhihu.com", "/api/v4/notifications/")
+    };
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some(host)
+        && u.username().is_empty() && u.password().is_none() && u.port().is_none() && u.path().starts_with(prefix))
 }
 
 fn notification_timestamp(item: &Value) -> Option<i64> {
@@ -780,7 +821,7 @@ fn parse_notification(item: &Value, assume_invite: bool) -> Option<RawQuestion> 
         asker_headline: as_str(&asker, &["headline"]),
         answer_count: metrics.answers.unwrap_or(0),
         follower_count: metrics.followers.unwrap_or(0),
-        metrics: metrics.views.is_some().then_some(metrics),
+        metrics: Some(metrics),
         tags,
     })
 }

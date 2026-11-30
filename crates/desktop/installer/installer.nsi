@@ -813,6 +813,13 @@ Section Install
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 
+  nsExec::ExecToStack '"$INSTDIR\runtime\zhihu-qa-core.exe" --mark-installation'
+  Pop $0
+  Pop $1
+  ${If} $0 != "0"
+    Abort "无法保存本次安装标记，请重新运行安装程序。"
+  ${EndIf}
+
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
     SetAutoClose true
@@ -896,6 +903,7 @@ Section Uninstall
 
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
+  Delete "$INSTDIR\runtime\installation-id"
 
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"

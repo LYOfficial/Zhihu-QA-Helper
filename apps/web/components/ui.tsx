@@ -227,6 +227,16 @@ export function Spinner() {
   return <span className="spin" />;
 }
 
+export function ElapsedTime({ since }: { since: number }) {
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - since) / 1000));
+  return <small className="login-elapsed" role="timer" aria-live="off">已用时 {seconds >= 60 && `${Math.floor(seconds / 60)} 分 `}{seconds % 60} 秒</small>;
+}
+
 export function Stars({ n }: { n: number }) {
   return (
     <span className="stars">

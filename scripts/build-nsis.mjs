@@ -20,7 +20,7 @@ function run(command, args, cwd = root) {
 if (process.platform !== "win32" || process.arch !== "x64") {
   throw new Error("请使用 Windows x64、x64 Node.js 与 x64 Python 构建此安装包。");
 }
-run(python, ["-c", "import struct; import PyInstaller, PIL; assert struct.calcsize('P') == 8"]);
+run(python, ["-c", "import struct; import PyInstaller, PIL, playwright.async_api; assert struct.calcsize('P') == 8"]);
 run(python, ["scripts/generate-nsis-artwork.py", artwork]);
 run("powershell.exe", ["-NoProfile", "-File", "scripts/build-nsis-skin.ps1", artwork]);
 run(process.execPath, ["../../node_modules/next/dist/bin/next", "build"], resolve(root, "apps/web"));

@@ -291,7 +291,7 @@ fn main() {
     tauri::Builder::default()
         .manage(CoreProcess(Mutex::new(child)))
         .manage(update::Updater::default())
-        .invoke_handler(tauri::generate_handler![update::update_status, update::install_update])
+        .invoke_handler(tauri::generate_handler![update::update_status, update::install_update, update::clear_desktop_cache])
         .setup(move |app| {
             // 窗口在运行时创建：开发时指向 Next dev server（可热更新），
             // 生产时指向内核托管的静态页。两者同源策略不同，不能用同一个 URL。

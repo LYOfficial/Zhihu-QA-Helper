@@ -18,9 +18,7 @@ pub fn spawn(state: Shared) {
             };
             let auto_sync = {
                 let db = state.db.lock().await;
-                let can_sync = db.conn.query_row(
-                    "SELECT cookie<>'' FROM active_account", [], |row| row.get::<_, bool>(0)
-                ).unwrap_or(false);
+                let can_sync = state.zhurl.can_read(&db).unwrap_or(false);
                 can_sync && tasks::load_settings(&db).auto_sync && !tasks::onboarding_required(&db.conn).unwrap_or(true)
             };
 

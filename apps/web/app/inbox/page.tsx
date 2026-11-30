@@ -15,7 +15,7 @@ import { api, toast } from "@/lib/api";
 import { questionOpportunity } from "@/lib/creator-metrics";
 import { clearDraftRecovery } from "@/lib/draft-recovery";
 import { useLoad, usePoll } from "@/lib/hooks";
-import type { DomainCount, Job, Question, Session } from "@/lib/types";
+import type { DomainCount, Job, Question } from "@/lib/types";
 
 function Inbox() {
   const t = useThemeCopy();
@@ -39,8 +39,6 @@ function Inbox() {
   const qs = useLoad<{ questions: Question[]; domains: DomainCount[]; metricsJobId: string | null }>(() =>
     api.get("/api/questions?status=all")
   );
-  const session = useLoad<Session>(() => api.get("/api/session"));
-  const canSync = session.data?.canSyncNotifications;
   const { reload } = qs;
   usePoll(() => void reload(true), 5000, true);
   const all = qs.data?.questions ?? [];
@@ -178,13 +176,16 @@ function Inbox() {
   }
 
   async function syncNow(recent = false) {
-    if (syncJob?.state === "running") return;
+    if (starting || syncJob?.state === "running") return;
+    setStarting(true);
     try {
       const result = await api.post<{ jobId: string }>(recent ? "/api/questions/sync/recent" : "/api/questions/sync");
       setSyncJob({ id: result.jobId, kind: "sync", questionId: null, stage: "准备", progress: 0.02, message: recent ? "正在准备最近 3 天通知" : "正在连接知乎", state: "running", startedAt: new Date().toISOString(), finishedAt: null });
       toast(recent ? "开始同步最近 3 天的邀请与推荐" : "开始同步知乎通知", "ok");
     } catch (e) {
       toast(e instanceof Error ? e.message : "同步失败", "err");
+    } finally {
+      setStarting(false);
     }
   }
 
@@ -245,10 +246,9 @@ function Inbox() {
       <div className="list-tools"><small className="dim">{t("手动导入置顶", "亲自收录的奏章置顶")} · 共 {list.length} 条</small>
         {pages > 1 && <div className="inline-tools"><button className="btn btn-sm" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>上一页</button><span>{currentPage + 1} / {pages}</span><button className="btn btn-sm" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>下一页</button></div>}
       </div>
-      <details className="creator-help"><summary>评分说明</summary><p>契合度衡量问题与领域画像的匹配程度。答题分综合浏览、关注、回答数和问题新鲜度。缺口值为每条回答对应的浏览量。</p></details>
       {more && <Modal title="收件箱操作" onClose={() => setMore(false)}><div className="action-list">
-        {canSync && <><button className="btn" disabled={syncing} onClick={() => { setMore(false); void syncNow(); }}>立即同步</button>
-        <button className="btn" disabled={syncing} onClick={() => { setMore(false); void syncNow(true); }}>同步近 3 天</button></>}
+        <button className="btn" disabled={syncing} onClick={() => { setMore(false); void syncNow(); }}>立即同步</button>
+        <button className="btn" disabled={syncing} onClick={() => { setMore(false); void syncNow(true); }}>同步近 3 天</button>
         <button className="btn" disabled={refreshingMetrics} onClick={() => { setMore(false); void refreshMetrics(false); }}>刷新机会数据</button>
         <button className="btn" onClick={() => { setMore(false); setTab("selected"); }}>查看重点队列</button></div></Modal>}
       {confirmDismiss && (

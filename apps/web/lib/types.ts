@@ -27,6 +27,7 @@ export interface Session {
   expiresAt: string | null;
   lastSyncAt: string | null;
   canSyncNotifications: boolean;
+  notificationLinked: boolean;
   canSyncAnswers: boolean;
 }
 
@@ -218,7 +219,7 @@ export interface Settings {
 
 export interface Job {
   id: string;
-  kind: "sync" | "research" | "profile" | "sources" | "discover_questions" | "creator_answers" | "question_metrics";
+  kind: "sync" | "research" | "profile" | "sources" | "discover_questions" | "creator_answers" | "question_metrics" | "notification_login";
   questionId: string | null;
   stage: string;
   progress: number;

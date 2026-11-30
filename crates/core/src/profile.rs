@@ -46,6 +46,12 @@ struct Analysis<'a> {
     model: ModelConfig,
 }
 
+struct SampleGroup {
+    ranked: Vec<usize>,
+    full: usize,
+    short: usize,
+}
+
 impl Analysis<'_> {
     async fn call(&self, stage: &str, mut payload: Value) -> Result<Value> {
         ensure!(
@@ -93,15 +99,20 @@ impl Analysis<'_> {
         &self,
         depth: Depth,
         answers: &[CreatorAnswer],
-    ) -> Result<(Vec<(usize, bool)>, Value)> {
+    ) -> Result<(Vec<SampleGroup>, Value)> {
         if depth != Depth::Full {
-            let full = match depth {
-                Depth::Deep => 10,
-                Depth::Medium => 5,
-                _ => 0,
+            let (full, short) = match depth {
+                Depth::Deep => (10, 90),
+                Depth::Medium => (5, 45),
+                _ => (0, 24),
             };
             return Ok((
-                select_group(answers, (0..answers.len()).collect(), full, usize::MAX),
+                vec![select_group(
+                    answers,
+                    (0..answers.len()).collect(),
+                    full,
+                    short,
+                )],
                 Value::Null,
             ));
         }
@@ -149,10 +160,75 @@ impl Analysis<'_> {
         }
         let picks = buckets
             .into_iter()
-            .flat_map(|indices| select_group(answers, indices, 10, 50))
+            .map(|indices| select_group(answers, indices, 10, 50))
             .collect();
         Ok((picks, domains))
     }
+
+    async fn sample_text(
+        &self,
+        answer: &CreatorAnswer,
+        client: &ZhihuClient,
+        secret: Option<&str>,
+        want_full: bool,
+        attempts_left: &mut usize,
+    ) -> Result<(String, bool)> {
+        let mut excerpt = profile_text(&answer.excerpt);
+        if !want_full && !excerpt.is_empty() {
+            return Ok((excerpt, false));
+        }
+        let cached: Option<(Option<String>, bool, String)> = self.state.db.lock().await.conn.query_row(
+            "SELECT content, truncated, excerpt FROM creator_answers WHERE account_id=?1 AND answer_id=?2
+             AND (?3 IS NULL OR updated_time IS ?3)",
+            params![self.account, answer.id, answer.updated_time], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).optional()?;
+        if let Some((body, truncated, saved_excerpt)) = cached {
+            let text = profile_text(body.as_deref().unwrap_or_default());
+            if !text.is_empty() {
+                if !truncated || !want_full {
+                    return Ok((text, want_full && !truncated));
+                }
+                if excerpt.is_empty() {
+                    excerpt = text;
+                }
+            }
+            if excerpt.is_empty() {
+                excerpt = profile_text(&saved_excerpt);
+            }
+            if !want_full && !excerpt.is_empty() {
+                return Ok((excerpt, false));
+            }
+        }
+        if *attempts_left > 0 {
+            if let Ok((body, truncated)) = answer_content(client, secret, &answer.id).await {
+                let text = profile_text(&body);
+                if !text.is_empty() {
+                    if !truncated || !want_full {
+                        return Ok((text, want_full && !truncated));
+                    }
+                    if excerpt.is_empty() {
+                        excerpt = text;
+                    }
+                }
+            }
+            *attempts_left -= 1;
+        }
+        Ok((excerpt, false))
+    }
+}
+
+fn profile_text(raw: &str) -> String {
+    let clean = |s: &str| {
+        s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+            .to_owned()
+    };
+    if !raw.contains(['<', '&']) {
+        return clean(raw);
+    }
+    let doc = dom_query::Document::fragment(raw);
+    doc.select("script,style,noscript,svg,nav,footer,form,iframe,header,aside,template,title")
+        .remove();
+    clean(&doc.formatted_text())
 }
 
 fn select_group(
@@ -160,7 +236,7 @@ fn select_group(
     mut ids: Vec<usize>,
     full: usize,
     short: usize,
-) -> Vec<(usize, bool)> {
+) -> SampleGroup {
     if full > 0 {
         ids.sort_by_cached_key(|&i| {
             let a = &answers[i];
@@ -174,11 +250,11 @@ fn select_group(
             ))
         });
     }
-    ids.into_iter()
-        .take(full.saturating_add(short))
-        .enumerate()
-        .map(|(rank, i)| (i, rank < full))
-        .collect()
+    SampleGroup {
+        ranked: ids,
+        full,
+        short,
+    }
 }
 
 async fn articles(
@@ -248,7 +324,7 @@ pub(crate) async fn analyze(
         "正在读取当前账号的创作目录",
     )
     .await;
-    let live = answer_catalog(state, job, &account, &token, &client, secret, depth.limit()).await;
+    let live = answer_catalog(state, job, &account, &token, &client, secret, crate::creator::CatalogRequest::Profile(depth.limit())).await;
     let mut used_snapshot = false;
     let mut catalog = match live {
         Ok((rows, _)) => rows,
@@ -301,41 +377,51 @@ pub(crate) async fn analyze(
         !catalog.is_empty() || depth == Depth::Light,
         "未获取到可分析的历史回答"
     );
-    let (picks, domains) = run.select(depth, &catalog).await?;
+    let (groups, domains) = run.select(depth, &catalog).await?;
     let mut samples = Vec::new();
-    for (pos, &(i, full)) in picks.iter().enumerate() {
-        let answer = &catalog[i];
-        let mut text = answer.excerpt.clone();
-        if full || text.trim().is_empty() {
-            let cached: Option<String> = state.db.lock().await.conn.query_row(
-                "SELECT content FROM creator_answers WHERE account_id=?1 AND answer_id=?2 AND truncated=0 AND trim(content)<>'' AND (?3 IS NULL OR updated_time IS ?3)",
-                params![account,answer.id,answer.updated_time], |r| r.get(0)).optional()?;
-            text = match cached {
-                Some(content) => content,
-                None => match answer_content(&client, secret, &answer.id).await {
-                    Ok((body, false)) => body,
-                    Ok((body, true)) if !full => body,
-                    _ if !full => String::new(),
-                    _ => anyhow::bail!(
-                        "无法取得《{}》的完整正文，请稍后重试或选择浅分析",
-                        answer.title
-                    ),
-                },
-            };
-        }
-        samples.push(
-            json!({"kind":"answer", "title":answer.title, "voteups":answer.metrics.votes,
-            "favorites":if depth == Depth::Light { None } else { answer.metrics.favorites }, "text":text, "full":full, "summaryOnly":!full}),
-        );
-        if pos % 10 == 0 {
-            job_step(
-                state,
-                job,
-                "整理代表作",
-                0.51 + 0.08 * pos as f64 / picks.len() as f64,
-                "正在整理摘录与回答正文",
-            )
-            .await;
+    let mut missing_full = false;
+    let mut any_full = false;
+    let group_count = groups.len();
+    for (index, group) in groups.into_iter().enumerate() {
+        job_step(
+            state,
+            job,
+            "整理代表作",
+            0.51 + 0.08 * index as f64 / group_count as f64,
+            "正在整理摘录与可读取的回答全文",
+        )
+        .await;
+        let (mut full_count, mut short_count) = (0, 0);
+        // 限制每组未取得所需正文的联网次数，额外候选仍可使用本机材料。
+        let mut attempts_left = (group.full * 2).max(5);
+        for i in group.ranked {
+            if full_count == group.full && short_count == group.short {
+                break;
+            }
+            let answer = &catalog[i];
+            let want_full = full_count < group.full;
+            let (mut text, full) = run
+                .sample_text(answer, &client, secret, want_full, &mut attempts_left)
+                .await?;
+            missing_full |= want_full && !full;
+            if text.is_empty() {
+                continue;
+            }
+            if full {
+                full_count += 1;
+                any_full = true;
+            } else {
+                if short_count == group.short {
+                    continue;
+                }
+                short_count += 1;
+                text = text.chars().take(240).collect();
+            }
+            samples.push(
+                json!({"kind":"answer", "title":answer.title, "voteups":answer.metrics.votes,
+                "favorites":if depth == Depth::Light { None } else { answer.metrics.favorites },
+                "text":text, "plainText":true, "full":full, "summaryOnly":!full}),
+            );
         }
     }
     if depth == Depth::Light && samples.len() < 24 {
@@ -343,12 +429,14 @@ pub(crate) async fn analyze(
     }
     ensure!(
         !samples.is_empty(),
-        "未能获取当前账号的公开创作，请检查主页、网络或稍后重试"
+        "没有可供研读的正文或摘录，请检查知乎连接后重试"
     );
-    let count = samples.len();
     let prepared = run
         .call("/v1/profile/prepare", json!({"samples":samples}))
         .await?;
+    let count = prepared["sampleSize"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("未取得可读样本数量"))? as usize;
     let mut blocks: Vec<String> = serde_json::from_value(prepared["blocks"].clone())?;
     ensure!(!blocks.is_empty(), "未取得可供分析的材料");
     while blocks.len() > 1 {
@@ -387,6 +475,15 @@ pub(crate) async fn analyze(
     if used_snapshot {
         if let Some(evidence) = result["evidence"].as_array_mut() {
             evidence.push(json!("本次使用了当前账号最近一次同步到本机的作答目录。"));
+        }
+    }
+    if missing_full {
+        if let Some(evidence) = result["evidence"].as_array_mut() {
+            evidence.push(json!(if any_full {
+                "部分回答的全文不可读，本次依据可读取的代表作全文和摘录分析。"
+            } else {
+                "本次未取得可读的回答全文，文风判断仅依据摘录。"
+            }));
         }
     }
     result["samples"] = prepared["examples"].clone();

@@ -137,6 +137,21 @@ fn notify(app: &AppHandle) {
     let _ = app.emit_to("main", "desktop-update-changed", ());
 }
 
+#[tauri::command]
+pub(crate) async fn clear_desktop_cache(window: tauri::WebviewWindow, state: tauri::State<'_, Updater>) -> Result<(), String> {
+    let update = state.0.lock().unwrap();
+    if update.progress.is_some() {
+        return Err("正在安装更新，请在更新完成后清理数据".into());
+    }
+    let cache = window.app_handle().path().app_cache_dir().map_err(|_| "无法定位更新缓存")?.join("updates");
+    match fs::remove_dir_all(cache) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("无法清除更新缓存：{e}")),
+        _ => {}
+    }
+    drop(update);
+    window.clear_all_browsing_data().map_err(|e| format!("无法清除桌面浏览缓存：{e}"))
+}
+
 fn scheduled_slot(now: DateTime<Utc>) -> (NaiveDate, u8) {
     let local = now.with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap());
     let day = local.date_naive();

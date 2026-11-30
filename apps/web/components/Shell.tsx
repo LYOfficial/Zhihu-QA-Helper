@@ -187,6 +187,16 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const health = useLoad<Health>(() => api.get("/api/health"));
   const stats = useLoad<StatsOverview>(() => api.get("/api/stats/overview"));
   React.useEffect(() => {
+    const channel = new BroadcastChannel("zhihu-qa-local-data");
+    channel.onmessage = (event) => {
+      if (event.data === "cleared") {
+        sessionStorage.clear();
+        window.location.replace("/");
+      }
+    };
+    return () => channel.close();
+  }, []);
+  React.useEffect(() => {
     const replay = () => setShowGuide(true);
     window.addEventListener("zhihu-show-onboarding", replay);
     return () => window.removeEventListener("zhihu-show-onboarding", replay);
@@ -254,7 +264,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     if (loggedIn === undefined || !("__TAURI_INTERNALS__" in window)) return;
     const previous = previousLoginLayout.current;
     previousLoginLayout.current = loggedIn;
-    if (previous === undefined || previous === loggedIn) return;
+    if (previous === loggedIn || (previous === undefined && loggedIn)) return;
     void (async () => {
       const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");
       const appWindow = getCurrentWindow();
@@ -391,7 +401,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         </div>
       </div>
 
-      {(showGuide || session.data.onboardingRequired) && <Onboarding key={user?.id} account={user} canSyncNotifications={session.data.canSyncNotifications} onExit={async (path) => {
+      {(showGuide || session.data.onboardingRequired) && <Onboarding key={user?.id} account={user} notificationLinked={session.data.notificationLinked} onExit={async (path) => {
         await session.reload(true);
         setShowGuide(false);
         void stats.reload(true);

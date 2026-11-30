@@ -64,6 +64,12 @@ impl Client {
         }
     }
 
+    pub(crate) async fn revoke(&self, session: &str) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3), self.post::<Value>("logout", json!({ "session":session })),
+        ).await;
+    }
+
     async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<Option<T>> {
         let response = self
             .http
@@ -147,7 +153,8 @@ pub(crate) async fn poll(State(st): State<Shared>, Json(_): Json<Value>) -> R {
         .await?
         .unwrap_or(Check::Expired);
     let status = match result {
-        Check::Pending | Check::Exchanging => "pending",
+        Check::Pending => "pending",
+        Check::Exchanging => "exchanging",
         Check::Expired => "expired",
         Check::Cancelled => "cancelled",
         Check::Failed => "failed",
@@ -162,7 +169,7 @@ pub(crate) async fn poll(State(st): State<Shared>, Json(_): Json<Value>) -> R {
             return Ok(Json(json!({"status": "complete"})));
         }
     };
-    if status != "pending" {
+    if !matches!(status, "pending" | "exchanging") {
         *pending = None;
     }
     Ok(Json(json!({"status": status})))
@@ -185,7 +192,7 @@ pub(crate) async fn cancel(State(st): State<Shared>, Json(_): Json<Value>) -> R 
     Ok(Json(json!({"ok": true})))
 }
 
-async fn persist(st: &AppState, auth: Authorized) -> Result<()> {
+async fn persist(st: &Shared, auth: Authorized) -> Result<()> {
     ensure!(
         !auth.session.is_empty()
             && !auth.user.id.is_empty()
@@ -193,23 +200,40 @@ async fn persist(st: &AppState, auth: Authorized) -> Result<()> {
             && auth.expires_at > chrono::Utc::now().timestamp(),
         "知乎授权已过期或未返回账号信息"
     );
-    let db = st.db.lock().await;
     let user = auth.user;
-    db.conn.execute(
-        "INSERT INTO account (id, zhihu_id, name, url_token, avatar_url, headline, answer_count,
-         articles_count, follower_count, oauth_session, oauth_expires_at, updated_at)
-         VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-         ON CONFLICT(id) DO UPDATE SET cookie=CASE WHEN account.zhihu_id=excluded.zhihu_id THEN account.cookie ELSE '' END,
-         zhihu_id=excluded.zhihu_id, name=excluded.name,
-         url_token=CASE WHEN account.zhihu_id=excluded.zhihu_id AND excluded.url_token='' THEN account.url_token ELSE excluded.url_token END,
-         avatar_url=excluded.avatar_url,
-         headline=excluded.headline, answer_count=excluded.answer_count, articles_count=excluded.articles_count,
-         follower_count=excluded.follower_count, oauth_session=excluded.oauth_session,
-         oauth_expires_at=excluded.oauth_expires_at, updated_at=excluded.updated_at",
-        params![user.id, user.name, user.url_token, user.avatar_url, user.headline, user.answer_count,
-            user.articles_count, user.follower_count, auth.session, auth.expires_at, now_iso()],
-    )?;
-    db.log_event("login", None, "知乎 OAuth 登录成功", &user.name);
+    let old_profile = {
+        let mut db = st.db.lock().await;
+        let tx = db.conn.transaction()?;
+        let old_profile: Option<String> = tx.query_row(
+            "SELECT notification_profile FROM account WHERE zhihu_id<>?1", [&user.id], |r| r.get(0),
+        ).optional()?;
+        if old_profile.is_some() {
+            tx.execute("DELETE FROM onboarding_finished", [])?;
+        }
+        tx.execute(
+            "INSERT INTO account (id, zhihu_id, name, url_token, avatar_url, headline, answer_count,
+             articles_count, follower_count, oauth_session, oauth_expires_at, updated_at)
+             VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(id) DO UPDATE SET cookie=CASE WHEN account.zhihu_id=excluded.zhihu_id THEN account.cookie ELSE '' END,
+             notification_profile=CASE WHEN account.zhihu_id=excluded.zhihu_id THEN account.notification_profile ELSE '' END,
+             zhihu_id=excluded.zhihu_id, name=excluded.name,
+             url_token=CASE WHEN account.zhihu_id=excluded.zhihu_id AND excluded.url_token='' THEN account.url_token ELSE excluded.url_token END,
+             avatar_url=excluded.avatar_url,
+             headline=excluded.headline, answer_count=excluded.answer_count, articles_count=excluded.articles_count,
+             follower_count=excluded.follower_count, oauth_session=excluded.oauth_session,
+             login_notifications_checked=0,
+             oauth_expires_at=excluded.oauth_expires_at, updated_at=excluded.updated_at",
+            params![user.id, user.name, user.url_token, user.avatar_url, user.headline, user.answer_count,
+                user.articles_count, user.follower_count, auth.session, auth.expires_at, now_iso()],
+        )?;
+        tx.commit()?;
+        db.log_event("login", None, "知乎 OAuth 登录成功", &user.name);
+        old_profile
+    };
+    if let Some(profile) = old_profile.filter(|p| !p.is_empty()) {
+        let st = st.clone();
+        tokio::spawn(async move { crate::notification_login::forget(&st, &profile).await });
+    }
     Ok(())
 }
 
@@ -231,15 +255,12 @@ pub(crate) async fn logout(State(st): State<Shared>, Json(_): Json<Value>) -> R 
             [],
         )?;
         db.log_event("logout", None, "退出登录", "");
+        st.zhurl.clear();
         session
     };
     if let Some(session) = session {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            st.oauth
-                .post::<Value>("logout", json!({ "session":session })),
-        )
-        .await;
+        crate::notification_login::cancel(&st,&session).await;
+        st.oauth.revoke(&session).await;
     }
     Ok(Json(json!({"ok": true})))
 }
@@ -317,7 +338,8 @@ mod tests {
             Default::default(),
             0,
         );
-        for (id, expected_cookie) in [("legacy", "fixture"), ("other", "")] {
+        st.db.lock().await.conn.execute("INSERT INTO onboarding_finished VALUES ('legacy')", [])?;
+        for (id, expected_cookie, needs_guide) in [("legacy", "fixture", false), ("other", "", true), ("legacy", "", true)] {
             let reply = json!({
                 "status": "complete", "session": "fixture-session",
                 "expiresAt": chrono::Utc::now().timestamp() + 300,
@@ -333,6 +355,7 @@ mod tests {
                 db.conn
                     .query_row("SELECT cookie FROM active_account", [], |row| row.get(0))?;
             assert_eq!(cookie, expected_cookie);
+            assert_eq!(crate::tasks::onboarding_required(&db.conn)?, needs_guide);
         }
         let db = st.db.lock().await;
         db.conn

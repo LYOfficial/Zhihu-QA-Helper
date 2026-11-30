@@ -204,11 +204,6 @@ export default function AnswersPage() {
           </form>
           <span className="dim">{list.data ? `${list.data.total} 条作答` : ""}</span>
         </div>
-        <details className="creator-help">
-          <summary>质效分怎么算</summary>
-          <p>加权互动 = 赞同 + 2 × 评论 + 1.5 × 收藏 + 0.5 × 喜欢。质效分 = 1,000 × 加权互动 ÷（阅读数 + 1,000）。</p>
-          <p>80 分起为极优，40 分起为高质，15 分起为中等。较少的阅读样本需要继续观察。</p>
-        </details>
         {list.error && <p role="alert">{list.error} <button className="btn btn-sm" onClick={() => void reload()}>重试</button></p>}
         {list.loading ? <p role="status"><Spinner /> 正在读取本机作答记录</p> : list.data?.answers.length ? (
           <div className="answer-list">

@@ -153,7 +153,33 @@ export default function SettingsContent({ embeddedModel = false }: { embeddedMod
   const [savingModel, setSavingModel] = React.useState(false);
   const [dialog, setDialog] = React.useState<"model" | "zhihu" | "schedule" | null>(null);
   const [modeSaving, setModeSaving] = React.useState(false);
+  const [confirmClear, setConfirmClear] = React.useState(false);
+  const [clearing, setClearing] = React.useState(false);
+  const [clearError, setClearError] = React.useState("");
   const openStatus = useLoad<ZhihuOpenStatus>(() => api.get(zhihuOpenPath), [dialog, ss.data?.user?.id]);
+
+  async function clearLocalData() {
+    if (clearing) return;
+    setClearing(true);
+    setClearError("");
+    try {
+      if ("__TAURI_INTERNALS__" in window) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("clear_desktop_cache");
+      }
+      localStorage.clear();
+      sessionStorage.clear();
+      await api.post("/api/settings/clear-data", { confirmed: true });
+      localStorage.clear();
+      const channel = new BroadcastChannel("zhihu-qa-local-data");
+      channel.postMessage("cleared");
+      channel.close();
+      window.location.replace("/");
+    } catch (error) {
+      setClearError(error instanceof Error ? error.message : String(error));
+      setClearing(false);
+    }
+  }
 
   function sortCronTimes(times: string[]) {
     return [...times].sort((a, b) => a.localeCompare(b));
@@ -813,6 +839,18 @@ export default function SettingsContent({ embeddedModel = false }: { embeddedMod
           <p className="hint" style={{ marginTop: 8 }}>
             已回答或弃用的问题会清掉本地配图，只保留归档的正文。
           </p>
+          <button type="button" className="btn btn-sm" style={{ color: "var(--cinnabar)" }}
+            onClick={() => { setClearError(""); setConfirmClear(true); }}>清除全部缓存</button>
+          {confirmClear && <Modal title="清除全部缓存并退出登录？" width={450}
+            dismissible={!clearing} onClose={() => setConfirmClear(false)}>
+            <p>这会停止后台任务，永久删除本机所有账号的草稿、回答归档、画像、配图和日志，并清除登录凭据、API 密钥及设置。知乎上已发布的内容会保留。</p>
+            {clearError && <p role="alert">{clearError}</p>}
+            <div className="dialog-actions">
+              <button type="button" className="btn" disabled={clearing} onClick={() => setConfirmClear(false)}>取消</button>
+              <button type="button" className="btn btn-red" disabled={clearing}
+                onClick={() => void clearLocalData()}>{clearing ? "正在清理…" : "清除并退出登录"}</button>
+            </div>
+          </Modal>}
         </details>
         </>}
       </div>
