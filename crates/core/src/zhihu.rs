@@ -300,26 +300,6 @@ impl ZhihuClient {
         })
     }
 
-    pub async fn my_answers(&self, url_token: &str, pages: usize) -> Result<Vec<Value>> {
-        let mut out = Vec::new();
-        for page in 0..pages {
-            match self.my_answers_page(url_token, page).await {
-                Ok(data) => {
-                    let len = data.len();
-                    out.extend(data);
-                    if len < 20 {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "zhihu", "历史回答第 {page} 页失败: {e}");
-                    break;
-                }
-            }
-        }
-        Ok(out)
-    }
-
     pub async fn answer_history_page(&self, url_token: &str, offset: usize) -> Result<(Vec<Value>, bool)> {
         let mut url = reqwest::Url::parse("https://www.zhihu.com/api/v4/members")?;
         url.path_segments_mut().map_err(|_| anyhow::anyhow!("无效的知乎地址"))?.push(url_token).push("answers");
@@ -400,48 +380,26 @@ impl ZhihuClient {
         }, created, views))
     }
 
-    pub async fn my_answers_page(&self, url_token: &str, page: usize) -> Result<Vec<Value>> {
-        let offset = page * 20;
-        let url = format!(
-            "https://www.zhihu.com/api/v4/members/{url_token}/answers?include=data[*].content,excerpt,voteup_count,comment_count,question.title&limit=20&offset={offset}&sort_by=voteups"
-        );
-        let v = self.send(reqwest::Method::GET, &url, true).await?;
-        Ok(v.get("data")
-            .and_then(|d| d.as_array())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    pub async fn my_articles(&self, url_token: &str, pages: usize) -> Result<Vec<Value>> {
-        let mut out = Vec::new();
-        for page in 0..pages {
-            match self.my_articles_page(url_token, page).await {
-                Ok(data) => {
-                    let len = data.len();
-                    out.extend(data);
-                    if len < 20 {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "zhihu", "历史文章第 {page} 页失败: {e}");
-                    break;
-                }
+    pub async fn member_page(&self, token: &str, kind: &str, offset: usize) -> Result<(Vec<Value>, Option<usize>)> {
+        anyhow::ensure!(!token.is_empty(), "未获取到答主主页标识");
+        let mut url = reqwest::Url::parse("https://www.zhihu.com/api/v4/members")?;
+        url.path_segments_mut().unwrap().push(token).push(kind);
+        url.query_pairs_mut().append_pair("include", "data[*].excerpt,voteup_count,favlists_count,created_time,question.id,question.title")
+            .append_pair("limit", "20").append_pair("offset", &offset.to_string()).append_pair("sort_by", "created");
+        let data = self.send(reqwest::Method::GET, url.as_str(), true).await?;
+        let rows = data["data"].as_array().ok_or_else(|| anyhow!("知乎没有返回创作列表"))?;
+        let paging = &data["paging"];
+        let next = match paging["is_end"].as_bool() {
+            Some(true) => None,
+            Some(false) => {
+                let next = paging["next"].as_str().and_then(|url| reqwest::Url::parse(url).ok())
+                    .and_then(|url| url.query_pairs().find(|(key, _)| key == "offset").and_then(|(_, value)| value.parse::<usize>().ok()))
+                    .filter(|next| *next > offset).ok_or_else(|| anyhow!("知乎创作列表分页异常"))?;
+                Some(next)
             }
-        }
-        Ok(out)
-    }
-
-    pub async fn my_articles_page(&self, url_token: &str, page: usize) -> Result<Vec<Value>> {
-        let offset = page * 20;
-        let url = format!(
-            "https://www.zhihu.com/api/v4/members/{url_token}/articles?include=data[*].content,excerpt,voteup_count,comment_count&limit=20&offset={offset}&sort_by=created"
-        );
-        let v = self.send(reqwest::Method::GET, &url, true).await?;
-        Ok(v.get("data")
-            .and_then(|d| d.as_array())
-            .cloned()
-            .unwrap_or_default())
+            None => anyhow::bail!("知乎未返回创作列表分页状态"),
+        };
+        Ok((rows.clone(), next))
     }
 }
 
@@ -470,6 +428,10 @@ async fn decode_response(resp: reqwest::Response) -> std::result::Result<Value, 
     let status = resp.status();
     let text = resp.text().await.map_err(RequestError::from)?;
     if !status.is_success() {
+        let body = serde_json::from_str::<Value>(&text).unwrap_or_default();
+        if body["error"]["need_login"] == true || body["error"]["code"] == 40353 {
+            return Err(RequestError::fatal("知乎要求登录或在官网完成账号验证"));
+        }
         return Err(RequestError {
             message: format!("HTTP {status}：知乎拒绝了请求：{}", slim(&text, 200)),
             retry_without_sign: matches!(status.as_u16(), 401 | 403 | 404),
@@ -482,6 +444,9 @@ async fn decode_response(resp: reqwest::Response) -> std::result::Result<Value, 
         ))
     })?;
     if let Some(error) = value.get("error") {
+        if error["need_login"] == true || error["code"] == 40353 {
+            return Err(RequestError::fatal("知乎要求登录或在官网完成账号验证"));
+        }
         let message = error
             .get("message")
             .and_then(|x| x.as_str())
@@ -824,6 +789,16 @@ fn parse_notification(item: &Value, assume_invite: bool) -> Option<RawQuestion> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn login_challenge_keeps_session_out_of_user_errors() {
+        let response = axum::http::Response::builder().status(403)
+            .body(r#"{"error":{"need_login":true,"code":40353,"redirect":"https://www.zhihu.com/account/unhuman?session=fixture"}}"#).unwrap();
+        let error = decode_response(response.into()).await.unwrap_err();
+        assert!(!error.retry_without_sign);
+        assert!(error.message.contains("验证"));
+        assert!(!error.message.contains("session"));
+    }
 
     #[test]
     fn normalizes_supported_share_links_and_rejects_other_content() {

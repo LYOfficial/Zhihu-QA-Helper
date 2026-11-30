@@ -10,5 +10,5 @@
 
 - 服务器按官方文档使用表单提交 `app_id`、`app_key`、`grant_type=authorization_code`、`redirect_uri` 和 `code`。回调须返回与本次请求匹配的 `state` 且来自发起授权的同一浏览器。桌面端使用独立的一次性凭据领取会话，服务端保存知乎 OAuth 令牌。
 - 真实 HTTPS 授权已验证知乎会回传 `state`，并可使用 `GET https://openapi.zhihu.com/user` 和 Bearer 令牌读取账号资料。应用使用 `hash_id` 和 `fullname`，用户信息接口返回的电话和邮箱字段不进入桌面会话。登录状态按令牌有效期到期，用户可随时退出并重新授权。
-- 使用[用户内容 API](https://developer.zhihu.com/docs?key=user_contents)时，服务同时发送开放平台 Access Secret、秒级时间戳与当前授权用户的 `X-OAuth-Token`。画像最多读取 24 条回答、16 篇文章的公开摘要，翻页跟随 `Paging.NextOffset`。桌面端设置中的个人 Access Secret 仍可用于搜索及明确绑定账号的本人内容。
-- 旧版账号首次升级也需授权。账号 ID 相同时沿用本机已存的答题历史和旧版网页会话。知乎 OAuth 当前只覆盖官方开放的能力。通知同步与创作中心同步需要同一账号已有的网页会话，使用 OAuth 新登录的账号可以导入问题、主动找题、拟稿和阅读其本机已存的历史作答。
+- 桌面端画像通过当前账号启用的个人 Access Secret 查询本人创作，未设置、关闭或请求失败时使用 zhurl 兼容接口。本机按账号保存历史作答。回调服务保留旧版客户端的授权摘要接口。
+- 旧版账号首次升级也需授权。账号 ID 相同时沿用本机已存的答题历史和旧版网页会话。私人邀请和创作中心指标需要相应会话权限。

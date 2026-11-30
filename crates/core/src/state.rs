@@ -18,6 +18,7 @@ pub struct AppState {
     pub image_slots: tokio::sync::Semaphore,
     pub answer_history_lock: Mutex<()>,
     pub creator_jobs_lock: Mutex<()>,
+    pub profile_start_lock: Mutex<()>,
     pub discovery_lock: Mutex<()>,
     pub login_sync_session: Mutex<String>,
 }
@@ -58,6 +59,7 @@ impl AppState {
             image_slots: tokio::sync::Semaphore::new(1),
             answer_history_lock: Mutex::new(()),
             creator_jobs_lock: Mutex::new(()),
+            profile_start_lock: Mutex::new(()),
             discovery_lock: Mutex::new(()),
             login_sync_session: Mutex::new(String::new()),
         })
@@ -98,9 +100,11 @@ impl AgentBridge {
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
-        let resp = self
-            .http
-            .post(format!("{}{}", self.base(), path))
+        let mut request = self.http.post(format!("{}{}", self.base(), path));
+        if path == "/v1/profile" || path.starts_with("/v1/profile/") {
+            request = request.timeout(std::time::Duration::from_secs(600));
+        }
+        let resp = request
             .json(body)
             .send()
             .await

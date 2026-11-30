@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod update;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 const INSTALLED_PORT: u16 = 18787;
 
@@ -38,9 +40,30 @@ fn core_port() -> u16 {
 struct CoreProcess(Mutex<Option<Child>>);
 
 #[cfg(windows)]
+fn open_event_name() -> Vec<u16> {
+    format!("Local\\ZhihuQAHelperOpen-{}\0", core_port()).encode_utf16().collect()
+}
+
+#[cfg(windows)]
+fn listen_for_reopen(app: tauri::AppHandle) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    std::thread::spawn(move || unsafe {
+        let event = CreateEventW(std::ptr::null(), 0, 0, open_event_name().as_ptr());
+        if !event.is_null() {
+            while WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+                show_main(&app);
+            }
+            CloseHandle(event);
+        }
+    });
+}
+
+#[cfg(windows)]
 fn acquire_single_instance() -> Option<isize> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
 
     let name: Vec<u16> = if core_port() == 8787 {
         "Local\\ZhihuQAHelperDesktop\0".to_string()
@@ -54,7 +77,14 @@ fn acquire_single_instance() -> Option<isize> {
         return None;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe { CloseHandle(handle) };
+        unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, open_event_name().as_ptr());
+            if !event.is_null() {
+                SetEvent(event);
+                CloseHandle(event);
+            }
+            CloseHandle(handle);
+        }
         return None;
     }
     Some(handle as isize)
@@ -181,9 +211,30 @@ fn trigger_sync() {
     }
 }
 
+fn stop_core(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<CoreProcess>() else { return };
+    let Some(mut child) = state.0.lock().unwrap().take() else { return };
+    let graceful = child.stdin.take().is_some();
+    let start = Instant::now();
+    while graceful && start.elapsed() < Duration::from_secs(5) {
+        if matches!(child.try_wait(), Ok(Some(_))) { return; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = app.emit_to("main", "desktop-opened", ());
+    }
+}
+
 fn main() {
     let Some(_instance_guard) = acquire_single_instance() else {
-        eprintln!("[desktop] 已有知乎答主助手实例在运行，忽略本次重复启动");
         return;
     };
     let runtime = runtime_dir();
@@ -239,6 +290,8 @@ fn main() {
 
     tauri::Builder::default()
         .manage(CoreProcess(Mutex::new(child)))
+        .manage(update::Updater::default())
+        .invoke_handler(tauri::generate_handler![update::update_status, update::install_update])
         .setup(move |app| {
             // 窗口在运行时创建：开发时指向 Next dev server（可热更新），
             // 生产时指向内核托管的静态页。两者同源策略不同，不能用同一个 URL。
@@ -292,23 +345,11 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "quit" => {
-                        if let Some(state) = app.try_state::<CoreProcess>() {
-                            if let Some(mut c) = state.0.lock().unwrap().take() {
-                                if c.stdin.take().is_none() {
-                                    let _ = c.kill();
-                                }
-                            }
-                        }
+                        stop_core(app);
                         app.exit(0);
                     }
                     "sync" => trigger_sync(),
-                    _ => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    _ => show_main(app),
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -322,8 +363,7 @@ fn main() {
                             if w.is_visible().unwrap_or(false) {
                                 let _ = w.hide();
                             } else {
-                                let _ = w.show();
-                                let _ = w.set_focus();
+                                show_main(app);
                             }
                         }
                     }
@@ -333,6 +373,11 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            #[cfg(windows)]
+            listen_for_reopen(app.handle().clone());
+            if runtime.is_some() && cfg!(all(windows, target_arch = "x86_64", feature = "installed-runtime")) {
+                update::start(app.handle().clone());
+            }
 
             let _ = window.show();
             let _ = window.set_focus();

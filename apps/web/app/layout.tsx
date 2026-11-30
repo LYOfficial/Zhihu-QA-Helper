@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import Shell from "@/components/Shell";
+import DesktopUpdate from "@/components/DesktopUpdate";
 import "./globals.css";
 import "./workspace.css";
 
@@ -19,6 +20,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="zh-CN">
       <body>
         <Shell>{children}</Shell>
+        <DesktopUpdate />
       </body>
     </html>
   );

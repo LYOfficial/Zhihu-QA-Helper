@@ -65,15 +65,9 @@ impl Client {
     }
 
     async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<Option<T>> {
-        let timeout = if path == "profile" {
-            Duration::from_secs(30)
-        } else {
-            Duration::from_secs(10)
-        };
         let response = self
             .http
             .post(format!("{SERVICE}/{path}"))
-            .timeout(timeout)
             .json(&body)
             .send()
             .await
@@ -303,20 +297,6 @@ pub(crate) async fn refresh(State(st): State<Shared>, Json(_): Json<Value>) -> R
         return Err(anyhow!("知乎账号已切换，请重试").into());
     }
     Ok(Json(json!(user)))
-}
-
-pub(crate) async fn profile_samples(st: &AppState, id: &str) -> Result<Vec<Value>> {
-    let (active, session) = active_session(st).await?;
-    ensure!(active == id, "知乎账号已切换，请重试");
-    let result: Value = st
-        .oauth
-        .post("profile", json!({"session": session}))
-        .await?
-        .ok_or_else(|| anyhow!("知乎授权已失效，请重新登录"))?;
-    result["samples"]
-        .as_array()
-        .cloned()
-        .ok_or_else(|| anyhow!("知乎公开创作样本格式异常"))
 }
 
 #[cfg(test)]

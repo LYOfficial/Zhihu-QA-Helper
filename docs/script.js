@@ -176,12 +176,8 @@ function initDownloads() {
 
   async function loadRelease() {
     lastChecked = Date.now();
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 6500);
     try {
-      const response = await fetch(endpoint, { signal: controller.signal, cache: 'no-cache', referrerPolicy: 'no-referrer' });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const release = await response.json();
+      const release = await fetchRelease();
       if (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name) || !Array.isArray(release.assets)) {
         throw new Error('没有可下载的正式版本');
       }
@@ -212,9 +208,26 @@ function initDownloads() {
         status.hidden = false;
         status.textContent = '暂时无法获取版本信息，可到 GitHub 查看最新发布。';
       }
-    } finally {
-      window.clearTimeout(timeout);
     }
+  }
+
+  async function fetchRelease() {
+    for (const url of ['latest-release.json', endpoint]) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 6000);
+      try {
+        const response = await fetch(url, { signal: controller.signal, cache: 'no-cache', referrerPolicy: 'no-referrer' });
+        if (response.ok) {
+          const release = await response.json();
+          if (release.draft === false && release.prerelease === false && Array.isArray(release.assets)) return release;
+        }
+      } catch {
+        // 官网索引暂不可用时读取 GitHub 正式发布记录
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    throw new Error('发布信息暂不可用');
   }
 
   mirror.checked = false;

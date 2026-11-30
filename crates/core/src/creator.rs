@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::{
     api::R,
     models::now_iso,
-    state::{zhihu_client_from_db, Shared, ZhihuOpenSettings},
+    state::{zhihu_client_from_db, AppState, Shared, ZhihuOpenSettings},
     tasks::{account_client, account_identity, job_end, job_start, job_step, IS_ANSWERED},
     zhihu::{
         as_str, count_field, is_content_id, parse_shared_link, strip_html, SharedLink, ZhihuClient,
@@ -24,24 +24,24 @@ const QUESTION_REFRESH_LIMIT: usize = 500;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AnswerMetrics {
-    reads: Option<i64>,
-    votes: Option<i64>,
-    comments: Option<i64>,
-    favorites: Option<i64>,
-    likes: Option<i64>,
+pub(crate) struct AnswerMetrics {
+    pub(crate) reads: Option<i64>,
+    pub(crate) votes: Option<i64>,
+    pub(crate) comments: Option<i64>,
+    pub(crate) favorites: Option<i64>,
+    pub(crate) likes: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CreatorAnswer {
-    id: String,
-    question_id: String,
-    title: String,
-    excerpt: String,
-    created_time: Option<i64>,
-    updated_time: Option<i64>,
-    metrics: AnswerMetrics,
+pub(crate) struct CreatorAnswer {
+    pub(crate) id: String,
+    pub(crate) question_id: String,
+    pub(crate) title: String,
+    pub(crate) excerpt: String,
+    pub(crate) created_time: Option<i64>,
+    pub(crate) updated_time: Option<i64>,
+    pub(crate) metrics: AnswerMetrics,
 }
 
 fn parse_answer(row: &Value) -> Result<CreatorAnswer> {
@@ -157,9 +157,9 @@ pub(crate) async fn sync_answers(State(st): State<Shared>) -> R {
 
 pub(crate) async fn start_answer_sync(st: &Shared, expected: Option<&str>) -> Result<String> {
     let _lock = st.creator_jobs_lock.lock().await;
-    let (account, client, access_secret) = {
+    let (account, token, client, access_secret) = {
         let db = st.db.lock().await;
-        let (account, _) = account_identity(&db.conn)?;
+        let (account, token) = account_identity(&db.conn)?;
         ensure!(
             expected.is_none_or(|expected| expected == account),
             "知乎账号已切换"
@@ -171,23 +171,29 @@ pub(crate) async fn start_answer_sync(st: &Shared, expected: Option<&str>) -> Re
         let access_secret = settings
             .profile_enabled(&account)
             .then_some(settings.secret);
-        (account, zhihu_client_from_db(&db)?, access_secret)
+        (account, token, zhihu_client_from_db(&db)?, access_secret)
     };
     let job = job_start(st, ANSWER_SYNC, None, "正在读取知乎作答").await;
     let state = st.clone();
     let job_id = job.clone();
     tokio::spawn(async move {
-        let result = match client.require_web_session() {
-            Ok(()) => sync_answers_inner(&state, &job_id, &account, &client).await,
-            Err(error) => Err(error),
-        };
-        let result = match (result, access_secret.as_deref()) {
-            (Err(_), Some(secret)) => sync_open_answers(&state, &job_id, &account, secret).await,
-            (Err(_), None) if client.cookie.trim().is_empty() => Err(anyhow!(
-                "请在设置中启用当前账号的知乎 Access Secret，以同步历史作答"
-            )),
-            (result, _) => result,
-        };
+        let result = async {
+            let (answers, complete) = answer_catalog(
+                &state,
+                &job_id,
+                &account,
+                &token,
+                &client,
+                access_secret.as_deref(),
+                None,
+            )
+            .await?;
+            let mut db = state.db.lock().await;
+            ensure!(account_identity(&db.conn)?.0 == account, "知乎账号已切换");
+            save_answers(&mut db.conn, &account, answers.iter(), complete)?;
+            Ok::<_, anyhow::Error>(answers.len())
+        }
+        .await;
         if let Some(secret) = access_secret {
             if let Err(error) = refresh_account_activity(&state, &account, &secret).await {
                 tracing::debug!("创作统计更新未完成：{error}");
@@ -207,47 +213,6 @@ pub(crate) async fn start_answer_sync(st: &Shared, expected: Option<&str>) -> Re
         }
     });
     Ok(job)
-}
-
-async fn sync_answers_inner(
-    st: &Shared,
-    job: &str,
-    account: &str,
-    client: &ZhihuClient,
-) -> Result<usize> {
-    let mut offset = Some(0);
-    let mut answers = std::collections::HashMap::new();
-    while let Some(current) = offset {
-        let (rows, next) = client.creator_answers_page(current).await?;
-        for row in &rows {
-            let answer = parse_answer(row)?;
-            answers.entry(answer.id.clone()).or_insert(answer);
-        }
-        {
-            let db = st.db.lock().await;
-            ensure!(
-                account_identity(&db.conn)?.0 == account,
-                "知乎账号已切换，请重新同步"
-            );
-        }
-        let progress = 0.1 + 0.8 * (answers.len() as f64 / (answers.len() as f64 + 100.0));
-        job_step(
-            st,
-            job,
-            "同步作答",
-            progress,
-            &format!("已读取 {} 条回答", answers.len()),
-        )
-        .await;
-        offset = next;
-    }
-    let mut db = st.db.lock().await;
-    ensure!(
-        account_identity(&db.conn)?.0 == account,
-        "知乎账号已切换，请重新同步"
-    );
-    save_answers(&mut db.conn, account, answers.values(), true)?;
-    Ok(answers.len())
 }
 
 fn parse_open_answer(row: &Value) -> Result<CreatorAnswer> {
@@ -287,52 +252,211 @@ fn parse_open_answer(row: &Value) -> Result<CreatorAnswer> {
     })
 }
 
-async fn sync_open_answers(st: &Shared, job: &str, account: &str, secret: &str) -> Result<usize> {
-    let mut offset = 0u64;
-    let mut answers = std::collections::HashMap::new();
-    for _ in 0..50 {
-        let page = crate::zhihu_open::get(
-            "user/contents",
-            secret,
-            &[
-                ("ContentType", "answer"),
-                ("Limit", "50"),
-                ("Offset", &offset.to_string()),
-            ],
-        )
-        .await?;
-        let rows = page["Items"]
-            .as_array()
-            .ok_or_else(|| anyhow!("知乎没有返回回答列表"))?;
-        for row in rows {
-            let answer = parse_open_answer(row)?;
-            answers.entry(answer.id.clone()).or_insert(answer);
-        }
-        {
-            let db = st.db.lock().await;
-            ensure!(account_identity(&db.conn)?.0 == account, "知乎账号已切换");
-        }
-        job_step(
-            st,
-            job,
-            "同步作答",
-            0.1 + 0.8 * (answers.len() as f64 / (answers.len() as f64 + 100.0)),
-            &format!("已读取 {} 条回答", answers.len()),
-        )
-        .await;
-        if page["Paging"]["IsEnd"] == true {
-            let mut db = st.db.lock().await;
-            ensure!(account_identity(&db.conn)?.0 == account, "知乎账号已切换");
-            save_answers(&mut db.conn, account, answers.values(), false)?;
-            return Ok(answers.len());
-        }
-        offset = page["Paging"]["NextOffset"]
-            .as_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|next| *next > offset && !rows.is_empty())
-            .ok_or_else(|| anyhow!("知乎回答分页异常"))?;
+#[derive(Clone, Copy)]
+enum CatalogSource<'a> {
+    Open(&'a str),
+    Creator,
+    Member(&'a str),
+}
+
+fn parse_member_answer(row: &Value) -> Result<CreatorAnswer> {
+    let id = as_str(row, &["id"]);
+    let question_id = as_str(row, &["question", "id"]);
+    ensure!(
+        is_content_id(&id) && is_content_id(&question_id),
+        "知乎未返回有效的回答和问题编号"
+    );
+    Ok(CreatorAnswer {
+        id,
+        question_id,
+        title: as_str(row, &["question", "title"]),
+        excerpt: strip_html(row["excerpt"].as_str().unwrap_or_default()),
+        created_time: count_field(row, &["created_time"]),
+        updated_time: count_field(row, &["updated_time"]),
+        metrics: AnswerMetrics {
+            votes: count_field(row, &["voteup_count"]),
+            favorites: count_field(row, &["favlists_count", "collect_count"]),
+            comments: count_field(row, &["comment_count"]),
+            reads: None,
+            likes: None,
+        },
+    })
+}
+
+fn open_next(page: &Value, offset: usize) -> Result<Option<usize>> {
+    match page["Paging"]["IsEnd"].as_bool() {
+        Some(true) => Ok(None),
+        Some(false) => as_str(page, &["Paging", "NextOffset"])
+            .parse::<usize>()
+            .ok()
+            .filter(|next| *next > offset)
+            .map(Some)
+            .ok_or_else(|| anyhow!("知乎回答分页异常")),
+        None => Err(anyhow!("知乎回答分页状态缺失")),
     }
-    anyhow::bail!("知乎回答分页超过本次同步上限")
+}
+
+impl CatalogSource<'_> {
+    async fn page(
+        self,
+        client: &ZhihuClient,
+        offset: usize,
+    ) -> Result<(Vec<CreatorAnswer>, Option<usize>)> {
+        let (rows, next, parse): (_, _, fn(&Value) -> Result<CreatorAnswer>) = match self {
+            Self::Open(secret) => {
+                let page = crate::zhihu_open::get(
+                    "user/contents",
+                    secret,
+                    &[
+                        ("ContentType", "answer"),
+                        ("Limit", "50"),
+                        ("Offset", &offset.to_string()),
+                        ("SortField", "ts"),
+                        ("SortOrder", "desc"),
+                    ],
+                )
+                .await?;
+                let next = open_next(&page, offset)?;
+                (
+                    page["Items"]
+                        .as_array()
+                        .ok_or_else(|| anyhow!("知乎没有返回回答列表"))?
+                        .clone(),
+                    next,
+                    parse_open_answer,
+                )
+            }
+            Self::Creator => {
+                let (rows, next) = client.creator_answers_page(offset).await?;
+                (rows, next, parse_answer)
+            }
+            Self::Member(token) => {
+                let (rows, next) = client.member_page(token, "answers", offset).await?;
+                (rows, next, parse_member_answer)
+            }
+        };
+        Ok((rows.iter().map(parse).collect::<Result<_>>()?, next))
+    }
+}
+
+async fn collect_pages<F, Fut>(limit: Option<usize>, mut page: F) -> Result<Vec<CreatorAnswer>>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<CreatorAnswer>, Option<usize>)>>,
+{
+    let mut answers = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut offset = 0;
+    loop {
+        let (rows, next) = page(offset).await?;
+        let before = answers.len();
+        let empty = rows.is_empty();
+        answers.extend(rows.into_iter().filter(|a| seen.insert(a.id.clone())));
+        if let Some(limit) = limit {
+            if answers.len() >= limit {
+                answers.truncate(limit);
+                return Ok(answers);
+            }
+        }
+        let Some(next) = next else { return Ok(answers) };
+        ensure!(
+            next > offset && (empty || before < answers.len()),
+            "知乎重复返回同一页回答"
+        );
+        offset = next;
+    }
+}
+
+pub(crate) async fn answer_catalog(
+    st: &AppState,
+    job: &str,
+    account: &str,
+    token: &str,
+    client: &ZhihuClient,
+    secret: Option<&str>,
+    limit: Option<usize>,
+) -> Result<(Vec<CreatorAnswer>, bool)> {
+    let mut sources = Vec::new();
+    if let Some(secret) = secret {
+        sources.push(CatalogSource::Open(secret));
+    }
+    if client.require_web_session().is_ok() {
+        sources.push(CatalogSource::Creator);
+    }
+    sources.push(CatalogSource::Member(token));
+    let mut failure = None;
+    for source in sources {
+        let result = collect_pages(limit, |offset| async move {
+            ensure!(
+                account_identity(&st.db.lock().await.conn)?.0 == account,
+                "知乎账号已切换"
+            );
+            if offset > 0 && offset % 200 == 0 {
+                job_step(st, job, "读取历史作答", 0.18, "正在逐页读取历史作答").await;
+            }
+            source.page(client, offset).await
+        })
+        .await;
+        match result {
+            Ok(rows) if !rows.is_empty() => {
+                return Ok((
+                    rows,
+                    limit.is_none() && matches!(source, CatalogSource::Creator),
+                ))
+            }
+            Ok(_) => (),
+            Err(error) => failure = Some(error),
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok((Vec::new(), false))
+}
+
+pub(crate) fn cached_catalog(
+    conn: &Connection,
+    account: &str,
+    limit: Option<usize>,
+) -> Result<Vec<CreatorAnswer>> {
+    let mut stmt = conn.prepare("SELECT answer_id,question_id,title,excerpt,created_time,updated_time,metrics
+        FROM creator_answers WHERE account_id=?1 AND synced_at=(SELECT synced_at FROM creator_answer_sync WHERE account_id=?1)
+        ORDER BY created_time DESC, length(answer_id) DESC, answer_id DESC LIMIT ?2")?;
+    let mut out = Vec::new();
+    let mut rows = stmt.query(params![account, limit.map(|n| n as i64).unwrap_or(-1)])?;
+    while let Some(row) = rows.next()? {
+        out.push(CreatorAnswer {
+            id: row.get(0)?,
+            question_id: row.get(1)?,
+            title: row.get(2)?,
+            excerpt: row.get(3)?,
+            created_time: row.get(4)?,
+            updated_time: row.get(5)?,
+            metrics: serde_json::from_str(&row.get::<_, String>(6)?)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) async fn answer_content(
+    client: &ZhihuClient,
+    secret: Option<&str>,
+    id: &str,
+) -> Result<(String, bool)> {
+    ensure!(is_content_id(id), "无效的回答编号");
+    if let Some(secret) = secret {
+        let url = format!("https://www.zhihu.com/answer/{id}");
+        if let Ok(data) =
+            crate::zhihu_open::get("user/content_detail", secret, &[("ContentUrl", &url)]).await
+        {
+            if data["ContentType"] == "answer" && as_str(&data, &["ContentToken"]) == id {
+                if let Some(body) = data["Body"].as_str().filter(|body| !body.trim().is_empty()) {
+                    return Ok((body.to_owned(), false));
+                }
+            }
+        }
+    }
+    client.creator_answer_content(id).await
 }
 
 async fn refresh_account_activity(st: &Shared, account: &str, secret: &str) -> Result<()> {
@@ -419,7 +543,7 @@ fn save_answers<'a>(
 }
 
 pub(crate) async fn get_answer(State(st): State<Shared>, Path(id): Path<String>) -> R {
-    let (account, updated, client, secret) = {
+    let (account, updated, client, secret, cached_excerpt) = {
         let db = st.db.lock().await;
         let (account, _) = account_identity(&db.conn)?;
         let (content, truncated, updated): (Option<String>, bool, Option<i64>) = db.conn.query_row(
@@ -427,32 +551,21 @@ pub(crate) async fn get_answer(State(st): State<Shared>, Path(id): Path<String>)
             params![account, id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?.ok_or_else(|| anyhow!("本账号没有这条回答记录，请先同步作答"))?;
-        if let Some(content) = content {
+        if let Some(content) = content.as_ref().filter(|_| !truncated) {
             return Ok(Json(json!({ "content": content, "truncated": truncated })));
         }
         let settings = ZhihuOpenSettings::load(&db)?;
         let secret = settings
             .profile_enabled(&account)
             .then_some(settings.secret);
-        (account, updated, zhihu_client_from_db(&db)?, secret)
+        (account, updated, zhihu_client_from_db(&db)?, secret, content)
     };
     if !is_content_id(&id) {
         return Err(anyhow!("无效的回答编号").into());
     }
-    let (content, truncated) = match (secret, client.creator_answer_content(&id).await) {
-        (_, Ok(value)) => value,
-        (Some(secret), Err(_)) => {
-            let url = format!("https://www.zhihu.com/answer/{id}");
-            let data =
-                crate::zhihu_open::get("user/content_detail", &secret, &[("ContentUrl", &url)])
-                    .await?;
-            let body = data["Body"]
-                .as_str()
-                .filter(|body| !body.is_empty())
-                .ok_or_else(|| anyhow!("知乎未提供回答正文"))?;
-            (body.to_owned(), false)
-        }
-        (None, Err(error)) => return Err(error.into()),
+    let (content, truncated) = match answer_content(&client, secret.as_deref(), &id).await {
+        Ok(fresh) => fresh,
+        Err(error) => (cached_excerpt.ok_or(error)?, true),
     };
     let db = st.db.lock().await;
     if account_identity(&db.conn)?.0 != account {
@@ -593,6 +706,10 @@ async fn refresh_question_metrics(
         while let Some(result) = batch.join_next().await {
             attempted += 1;
             let (question_id, local_ids, result) = result?;
+            let title = result
+                .as_ref()
+                .ok()
+                .map(|(question, _, _)| question.title.clone());
             let (metrics, error) = match result {
                 Ok((question, _, _)) => (
                     question.metrics.filter(|m| {
@@ -618,6 +735,12 @@ async fn refresh_question_metrics(
                 account_identity(&db.conn)?.0 == account,
                 "知乎账号已切换，请重新刷新"
             );
+            if let Some(title) = title {
+                if db.conn.execute("UPDATE questions SET title=?2 WHERE question_id=?1 AND title=('待补题目 · '||question_id)",
+                    params![question_id,title])? > 0 {
+                    crate::tasks::refresh_inbox_fit(&db.conn)?;
+                }
+            }
             if let Some(metrics) = metrics {
                 db.conn.execute(
                     "UPDATE questions SET question_id=?1, metrics=?3, answer_count=?4, follower_count=?5,
@@ -673,6 +796,47 @@ async fn refresh_question_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn answer_pages_follow_opaque_offsets_until_end_or_unique_recent_limit() -> Result<()> {
+        for limit in [Some(24), Some(50), Some(100), None] {
+            let mut calls = 0;
+            let rows = collect_pages(limit, |offset| {
+                calls += 1;
+                let page_number = offset / 71;
+                let first = page_number * 49;
+                let end = (first + 50).min(8105);
+                let next = (end < 8105).then_some(offset + 71);
+                let rows = (first..end)
+                    .map(|n| {
+                        parse_open_answer(&json!({
+                    "ContentType":"answer", "Url":format!("https://www.zhihu.com/answer/{n}"),
+                    "Title":format!("题目 {n}"), "CreatedAt":9000-n,"LikeCount":2,"FavoriteCount":4
+                })).unwrap()
+                    })
+                    .collect();
+                std::future::ready(Ok((rows, next)))
+            })
+            .await?;
+            assert_eq!(rows.len(), limit.unwrap_or(8105));
+            assert_eq!(rows.last().unwrap().id, (rows.len() - 1).to_string());
+            assert!(if limit.is_none() {
+                calls > 160
+            } else {
+                calls <= 3
+            });
+        }
+        assert_eq!(
+            open_next(&json!({"Paging":{"IsEnd":false,"NextOffset":"71"}}), 0)?,
+            Some(71)
+        );
+        assert_eq!(
+            open_next(&json!({"Paging":{"IsEnd":false,"NextOffset":71}}), 0)?,
+            Some(71)
+        );
+        assert!(open_next(&json!({"Paging":{"IsEnd":false,"NextOffset":71}}), 71).is_err());
+        Ok(())
+    }
 
     #[test]
     fn missing_metrics_use_original_links_and_skip_recent_failures() -> Result<()> {

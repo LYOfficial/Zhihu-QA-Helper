@@ -539,6 +539,24 @@ Function .onInit
     StrCpy $UpdateMode 1
   ${EndIf}
 
+  ; 自动更新时等旧主程序退出，避免覆盖正在使用的运行文件
+  ${If} $UpdateMode = 1
+    ClearErrors
+    ${GetOptions} $CMDLINE "/WAITPID=" $0
+    ${IfNot} ${Errors}
+      System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i r0) p.r1'
+      ${If} $1 P<> 0
+        System::Call 'kernel32::WaitForSingleObject(p r1, i 30000) i.r2'
+        System::Call 'kernel32::CloseHandle(p r1)'
+        ${If} $2 != 0
+          MessageBox MB_ICONSTOP "旧版本未能退出，请退出托盘中的知乎答主助手后重试。"
+          Abort
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
   !endif

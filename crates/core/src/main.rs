@@ -8,6 +8,7 @@ mod creator;
 mod db;
 mod models;
 mod oauth;
+mod profile;
 mod scheduler;
 mod state;
 mod tasks;

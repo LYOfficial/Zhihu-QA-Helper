@@ -29,15 +29,11 @@ GET https://www.zhihu.com/api/v4/notifications/v2/vote_thank?limit=20
 宁可漏，不可错 —— 解析不出问题 id 的条目直接丢弃，不猜。请求失败、非 JSON 风控页和缺少
 `data` 数组都会记录明确错误；所有来源失败时任务直接失败，不再伪装成“同步成功，读取 0 条”。
 
-## 历史内容（画像用）
+## 画像的数据来源与分析深度
 
-```
-GET https://www.zhihu.com/api/v4/members/{url_token}/answers?include=data[*].content,excerpt,voteup_count,comment_count,question.title&limit=20&offset=0&sort_by=voteups
-GET https://www.zhihu.com/api/v4/members/{url_token}/articles?include=data[*].content,excerpt,voteup_count,comment_count&limit=20&offset=0&sort_by=created
-```
+OAuth 登录确认账号身份。桌面端在当前账号启用个人 Access Secret 时，优先分页读取开放平台的本人创作目录，需要研读全文时另取正文。未启用或开放平台不可用时使用 zhurl 兼容的知乎接口。有同账号网页会话时可读创作中心，否则尝试公开的成员作答列表。知乎要求登录或验证、网络故障时，画像可使用本账号上次同步的作答目录及已保存的正文。
 
-翻页用 `offset`，`data` 长度不足 20 即视为到底。默认各取 3 页 / 2 页，够画像用了，
-再多会把 token 烧在无关的早期内容上。
+浅分析阅读摘录，中度和深度分析会从近期作答中按赞同与收藏选出代表作研读。全量分析先读完可访问的作答题目，再按领域选取代表作。长文分段研读并汇总。无法取到选定回答的完整正文时会说明原因，保留上次画像。
 
 ## 历史作答与选题数据
 

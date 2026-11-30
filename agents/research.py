@@ -288,7 +288,8 @@ def parse_doc(html: str, base_url: str, image_markers=None):
 def clean_sample(text: str) -> str:
     if re.search(r"</?[a-z][^>]*>", text, re.I):
         parser = _DocParser()
-        parser.feed(text[:32000])
+        parser.feed(text)
+        parser.close()
         text = parser.text()
     return "\n\n".join(part.strip() for part in text.splitlines() if part.strip())
 
@@ -578,6 +579,34 @@ def gather_web(query: str, max_pages: int = 3, deadline: float | None = None, so
     else:
         urls = web_search(query, limit=max_pages * 2, timeout=6, recent=recent)
     return _read_web_pages(urls, query, sources, max_pages, deadline)
+
+
+def gather_zhihu_web(query, deadline, sources=()):
+    params = urllib.parse.urlencode({"q":query, "t":"general", "limit":6, "include":"data[*].object,type"})
+    url = "https://www.zhihu.com/api/v4/search_v3?" + params
+    if time.time() >= deadline:
+        return []
+    try:
+        raw, _, charset = fetch(url, timeout=min(4, deadline-time.time()), allowed=lambda u: u == url)
+        response = json.loads(_decode(raw, charset))
+        items = response.get("data", []) if isinstance(response, dict) else []
+    except (OSError, ValueError):
+        return []
+    urls = []
+    for row in items or []:
+        obj = row.get("object") if isinstance(row,dict) else None
+        if not isinstance(obj,dict):
+            continue
+        kind, identity = obj.get("type"), str(obj.get("id", ""))
+        if not re.fullmatch(r"[0-9]{1,32}", identity):
+            continue
+        if kind == "answer":
+            urls.append("https://www.zhihu.com/answer/" + identity)
+        elif kind == "question":
+            urls.append("https://www.zhihu.com/question/" + identity)
+        elif kind == "article":
+            urls.append("https://zhuanlan.zhihu.com/p/" + identity)
+    return _read_web_pages(urls, query, sources, 3, deadline)
 
 
 def gather_zhihu_open(kind: str, query: str, deadline: float, sources=(), *, secret, recent=False) -> list[dict]:

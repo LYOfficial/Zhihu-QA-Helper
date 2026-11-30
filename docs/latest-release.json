@@ -1,0 +1,21 @@
+{
+  "tag_name": "v0.1.2",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "SHA256SUMS.txt",
+      "state": "uploaded",
+      "size": 102,
+      "digest": "sha256:20cb70b5c235c8e22b49a8ef72588a0a285077d9106c24c8462e7e71965cb927",
+      "browser_download_url": "https://github.com/LYOfficial/Zhihu-QA-Helper/releases/download/v0.1.2/SHA256SUMS.txt"
+    },
+    {
+      "name": "Zhihu-QA-Helper_0.1.2_x64-setup.exe",
+      "state": "uploaded",
+      "size": 12982854,
+      "digest": "sha256:00eb1d6159c5a6617ca41ee74439d12fd2e50ab00f0ef0437b758e446b48ac3a",
+      "browser_download_url": "https://github.com/LYOfficial/Zhihu-QA-Helper/releases/download/v0.1.2/Zhihu-QA-Helper_0.1.2_x64-setup.exe"
+    }
+  ]
+}

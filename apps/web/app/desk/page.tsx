@@ -647,7 +647,8 @@ function DeskInner() {
   const processing = liveJob?.state === "running" || starting || (!researchStatus && current.status === "researching");
   const canEdit = !resetting && loadedId === draftId && (!processing || !!serverMarkdown.current);
   const progress = Math.round((liveJob?.progress ?? 0) * 100);
-  const canStart = !resetting && !processing && loadedId === draftId && (editingDirection || (!!researchStatus?.resumable && researchStatus.draftSaved));
+  const needsTitle = current.title === "待补题目 · " + current.questionId;
+  const canStart = !needsTitle && !resetting && !processing && loadedId === draftId && (editingDirection || (!!researchStatus?.resumable && researchStatus.draftSaved));
 
   const unresolved = doubts.filter((d) => d.status === "unverified" || d.status === "open").length;
   const panelTitle = t("资料与核查", "随折考据");
@@ -815,6 +816,16 @@ function DeskInner() {
           <div className="dim">{[current.domain, current.subDomain, { imported: t("手动导入","亲自收录"), discovered: t("主动找题","访求新题"), invite: "邀请回答", recommend: "推荐回答" }[current.source]].filter(Boolean).join(" · ")}
             <button className="text-action" onClick={() => void openExternal(current.url)}>查看原题 ↗</button></div>
           <h2>{current.title}</h2>
+          {needsTitle && <form className="inline-tools" key={current.id} onSubmit={async e => {
+            e.preventDefault();
+            const title = String(new FormData(e.currentTarget).get("title") ?? "").trim();
+            if (!title) return;
+            try { await api.put("/api/questions/" + current.id + "/title", {title}); await qs.reload(true); }
+            catch (err) { toast(err instanceof Error ? err.message : "保存题目失败", "err"); }
+          }}>
+            <input className="input" name="title" aria-label="题目标题" placeholder="粘贴原题标题后即可拟稿" maxLength={500} required />
+            <button className="btn" type="submit">保存题目</button>
+          </form>}
         </div>
 
         {(processing || canStart || liveJob?.state === "failed" || draftError) && (

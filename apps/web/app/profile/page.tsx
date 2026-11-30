@@ -3,6 +3,7 @@
 import { useThemeCopy } from "@/lib/theme";
 
 import React from "react";
+import ProfileAnalysis, { type AnalysisRequest } from "@/components/ProfileAnalysis";
 import {
   Empty,
   IconSpark,
@@ -86,6 +87,7 @@ export default function ProfilePage() {
             toast("领域画像已更新", "ok");
             p.reload(true);
           } else {
+            p.reload(true);
             toast(`画像分析失败：${current.message}`, "err");
           }
         }
@@ -123,12 +125,12 @@ export default function ProfilePage() {
     }
   }
 
-  async function analyze() {
+  async function analyze(request: AnalysisRequest) {
     try {
       setBusy(true);
       setAnalyzing(true);
       setJob(null);
-      const started = await api.post<{ jobId?: string }>("/api/profile/analyze");
+      const started = await api.post<{ jobId?: string }>("/api/profile/analyze", request);
       jobIdRef.current = started.jobId ?? null;
       toast("已开始分析，进度会实时显示", "ok");
     } catch (e) {
@@ -149,16 +151,14 @@ export default function ProfilePage() {
           </h1>
           <p className="page-sub">
             {status === "ready"
-              ? `基于 ${p.data?.sampleSize ?? 0} 篇历史回答与文章归纳 · ${relTime(
+              ? `基于历史创作归纳 · ${relTime(
                   p.data?.updatedAt
                 )}更新`
               : "还没有画像。登录后让大模型读一遍你的历史回答，它会替你划出能力边界。"}
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn" onClick={analyze} disabled={busy || dirty}>
-            <IconSpark size={14} /> {t("重新分析","重编此册")}
-          </button>
+          <ProfileAnalysis label={t("重新分析", "重编此册")} disabled={busy || dirty || analyzing || status === "running"} onStart={analyze} />
         </div>
       </header>
 

@@ -60,6 +60,7 @@ pub fn router(state: Shared) -> Router {
         .route("/answers/sync", post(crate::creator::sync_answers))
         .route("/answers/{id}", get(crate::creator::get_answer))
         .route("/questions/import", post(import_question))
+        .route("/questions/{id}/title", axum::routing::put(complete_question_title))
         .route("/questions/discover", post(discover_questions))
         .route("/questions/sync", post(sync_now))
         .route("/questions/sync/recent", post(sync_recent_now))
@@ -155,8 +156,6 @@ async fn get_session(State(st): State<Shared>) -> R {
         None => (None, None, None, false),
     };
 
-    let can_sync_answers = can_sync_notifications || user.as_ref()
-        .is_some_and(|account| ZhihuOpenSettings::load(&db).is_ok_and(|settings| settings.profile_enabled(&account.id)));
     Ok(Json(json!(Session {
         logged_in,
         onboarding_required: logged_in && tasks::onboarding_required(&db.conn)?,
@@ -164,7 +163,7 @@ async fn get_session(State(st): State<Shared>) -> R {
         expires_at,
         last_sync_at,
         can_sync_notifications,
-        can_sync_answers,
+        can_sync_answers: logged_in,
     })))
 }
 
@@ -293,7 +292,12 @@ async fn get_profile(State(st): State<Shared>) -> R {
     })))
 }
 
-async fn analyze_profile(State(st): State<Shared>) -> R {
+async fn analyze_profile(State(st): State<Shared>, body: Option<Json<crate::profile::AnalysisRequest>>) -> R {
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    if request.depth == crate::profile::Depth::Full && !request.confirmed {
+        return Err(anyhow::anyhow!("请先确认全量分析的耗时和模型额度").into());
+    }
+    let _lock = st.profile_start_lock.lock().await;
     {
         let db = st.db.lock().await;
         let running: Option<String> = db
@@ -320,7 +324,7 @@ async fn analyze_profile(State(st): State<Shared>) -> R {
     let st2 = st.clone();
     let job_id2 = job_id.clone();
     tokio::spawn(async move {
-        if let Err(e) = tasks::run_profile_job(&st2, job_id2).await {
+        if let Err(e) = tasks::run_profile_job(&st2, job_id2, request.depth).await {
             tracing::warn!("画像分析失败: {e}");
         }
     });
@@ -584,6 +588,21 @@ async fn import_question(State(st): State<Shared>, Json(body): Json<Value>) -> R
     let url = body.get("url").and_then(Value::as_str).unwrap_or_default();
     let results = tasks::import_questions(&st, url).await?;
     Ok(Json(json!({"ok": true, "results": results})))
+}
+
+async fn complete_question_title(State(st): State<Shared>, Path(id): Path<String>, Json(body): Json<Value>) -> R {
+    let title = body["title"].as_str().unwrap_or_default().trim();
+    if title.is_empty() || title.chars().count() > 500 { return Err(anyhow::anyhow!("请输入有效题目（最多 500 字）").into()); }
+    let mut db = st.db.lock().await;
+    let tx = db.conn.transaction()?;
+    tasks::account_identity(&tx)?;
+    if tx.execute("UPDATE questions SET title=?2 WHERE id=?1 AND status='inbox' AND source='imported'
+       AND title=('待补题目 · '||question_id) AND title<>?2", params![id,title])? != 1 {
+        return Err(anyhow::anyhow!("题目已经更新，请刷新后查看").into());
+    }
+    tasks::refresh_inbox_fit(&tx)?;
+    tx.commit()?;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn discover_questions(State(st): State<Shared>) -> R {

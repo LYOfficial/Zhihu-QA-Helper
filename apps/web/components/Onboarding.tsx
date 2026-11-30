@@ -3,6 +3,7 @@
 import { useThemeCopy } from "@/lib/theme";
 
 import React from "react";
+import ProfileAnalysis from "./ProfileAnalysis";
 import { api } from "@/lib/api";
 import { useLoad } from "@/lib/hooks";
 import type { Job, Question, Session, Settings, WritingMode } from "@/lib/types";
@@ -113,9 +114,8 @@ export default function Onboarding({ account, canSyncNotifications, onExit }: { 
       {current.key === "model" && <SettingsContent embeddedModel />}
       {current.key === "open" && <ZhihuOpenSection account={account} />}
       {current.key === "mode" && (config.data ? <WritingModePicker value={modeChoice ?? config.data.writingMode ?? "automatic"} onChange={saveMode} disabled={savingMode} /> : <Spinner />)}
-      {current.key === "profile" && <button className="btn btn-primary" disabled={running || job?.state === "done"} onClick={() => void run("/api/profile/analyze", "profile")}>
-        分析我的画像
-      </button>}
+      {current.key === "profile" && <ProfileAnalysis label="分析我的画像" disabled={running || job?.state === "done"}
+        onStart={request => void run("/api/profile/analyze", "profile", request)} />}
       {current.key === "sync" && <button className="btn btn-primary" disabled={running || job?.state === "done"} onClick={() => void run("/api/questions/sync/recent", "sync", { selectOnly: true })}>
         同步近 3 天
       </button>}

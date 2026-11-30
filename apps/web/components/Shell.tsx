@@ -383,7 +383,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
           <span className="sep" />
           <span>{pending > 0 ? `${pending} 篇${paperTheme ? "候批" : "待定稿"}` : (paperTheme ? "案头已清" : "没有待定稿的回答")}</span>
           <span className="sep" />
-          <span>v{health.data?.version ?? "0.1.2"}</span>
+          <span>v{health.data?.version ?? "0.1.3"}</span>
           <span className="grow" />
           <span className="path" title={health.data?.dataDir}>
             {health.data?.dataDir}

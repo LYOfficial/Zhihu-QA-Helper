@@ -211,7 +211,8 @@ class ResearchTests(unittest.TestCase):
                      "text": "我在副手功能预览版发现这个情况。"}
         with patch.object(research, "gather", return_value=[official]), patch.object(research, "gather_web",
                 side_effect=lambda *args, **opts: [community] if opts.get("lane") == "discussion" else []) as search:
-            docs = investigation.gather_queries(["副手功能"], [], time.time() + 2, hotspot=True)
+            with patch.object(research, "gather_zhihu_web", return_value=[]):
+                docs = investigation.gather_queries(["副手功能"], [], time.time() + 2, hotspot=True)
         self.assertTrue(any(call.kwargs.get("recent") for call in search.call_args_list))
         self.assertTrue(any(call.kwargs.get("lane") == "news" for call in search.call_args_list))
         self.assertEqual({doc["sourceKind"] for doc in docs}, {"official", "community"})

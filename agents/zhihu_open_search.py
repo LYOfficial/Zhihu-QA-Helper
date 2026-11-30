@@ -71,16 +71,6 @@ def user_samples(secret: str, kind: str, count: int) -> list[dict]:
             and (item["Title"].strip() or item["Summary"].strip())]
 
 
-def profile_samples(secret: str) -> dict:
-    samples = {}
-    for kind, limit in (("answer", 24), ("article", 16)):
-        try:
-            samples[kind] = user_samples(secret, kind, limit)
-        except SearchError:
-            samples[kind] = []
-    return samples
-
-
 def check_credentials(secret: str) -> dict:
     checks = {
         "user_contents": lambda: user_samples(secret, "answer", 1),

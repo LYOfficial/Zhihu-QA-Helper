@@ -222,7 +222,7 @@ export default function AnswersPage() {
             ))}
           </div>
         ) : !list.error && (
-          <Empty glyph="答">{keyword ? "没有找到匹配的作答。" : list.data?.syncedAt ? "知乎没有返回作答记录。" : canSync ? "点击「同步作答」，在这里查看历史回答。" : "可在设置中启用当前账号的知乎 Access Secret，同步历史作答。"}</Empty>
+          <Empty glyph="答">{keyword ? "没有找到匹配的作答。" : list.data?.syncedAt ? "知乎没有返回作答记录。" : canSync ? "点击「同步作答」，在这里查看历史回答。" : "请先登录知乎账号，再同步历史作答。"}</Empty>
         )}
         {pages > 1 && (
           <nav aria-label="作答分页" className="answer-pagination">

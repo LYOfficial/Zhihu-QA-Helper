@@ -51,7 +51,7 @@ pub async fn job_end(state: &AppState, id: &str, ok: bool, msg: &str) {
 
 /// 智能体出错时返回的是 200 + {ok:false, error}，这里把真实原因透出去，
 /// 别让用户看到「没有返回正文」这种没用的提示。
-fn agent_ok(resp: &Value) -> Result<()> {
+pub(crate) fn agent_ok(resp: &Value) -> Result<()> {
     if resp.get("ok").and_then(|x| x.as_bool()) == Some(false) {
         let msg = resp
             .get("error")
@@ -120,7 +120,7 @@ pub fn onboarding_required(conn: &rusqlite::Connection) -> rusqlite::Result<bool
 }
 
 pub(crate) fn account_identity(conn: &rusqlite::Connection) -> Result<(String, String)> {
-    conn.query_row("SELECT zhihu_id, url_token FROM active_account",
+    conn.query_row("SELECT zhihu_id, COALESCE(NULLIF(url_token,''), zhihu_id) FROM active_account",
         [], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(|_| anyhow::anyhow!("尚未登录知乎账号"))
 }
@@ -174,6 +174,22 @@ async fn refresh_answer_history(state: &AppState, client: &ZhihuClient, account_
 }
 
 async fn sync_answer_history(state: &AppState, client: &ZhihuClient, account_id: &str, token: &str) -> &'static str {
+    let open = ZhihuOpenSettings::load(&*state.db.lock().await).unwrap_or_default();
+    if open.profile_enabled(account_id) {
+        if let Ok(data) = crate::zhihu_open::get("user/contents", &open.secret, &[("ContentType","answer"),("Limit","50")]).await {
+            if let Some(rows) = data["Items"].as_array() {
+                let ids: Vec<_> = rows.iter().filter_map(|row| match parse_shared_link(row["Url"].as_str()?).ok()? {
+                    SharedLink::Question(id) => Some(id), _ => None,
+                }).collect();
+                if !ids.is_empty() && ids.len() == rows.len() {
+                    let db = state.db.lock().await;
+                    if ids.iter().all(|id| db.conn.execute("INSERT OR IGNORE INTO answered_questions VALUES (?1,?2)",params![account_id,id]).is_ok()) {
+                        return if data["Paging"]["IsEnd"] == true { "" } else { "；已排除近期及本机已知的作答记录" };
+                    }
+                }
+            }
+        }
+    }
     match tokio::time::timeout(std::time::Duration::from_secs(35), refresh_answer_history(state, client, account_id, token)).await {
         Ok(Ok(true)) => "",
         Ok(Ok(false)) => "；已排除已记录的回答，剩余历史会在下次同步继续补齐",
@@ -256,19 +272,67 @@ fn share_urls(text: &str) -> Vec<&str> {
         .filter(|part| seen.insert(*part)).collect()
 }
 
+fn imported_link(id: &str, title: String) -> RawQuestion {
+    RawQuestion {
+        question_id: id.into(), zhihu_id: id.into(), url: format!("https://www.zhihu.com/question/{id}"),
+        title, source: "imported".into(), excerpt: String::new(), asker_name: String::new(),
+        asker_headline: String::new(), answer_count: 0, follower_count: 0, tags: vec![], metrics: None,
+    }
+}
+
+fn share_title(text: &str, url: &str) -> Option<String> {
+    let prefix = text.split_once(url)?.0.trim_end().lines().last()?.trim();
+    let title = prefix.strip_suffix(" - 知乎")?.split(" - ").next()?.trim();
+    (!title.is_empty() && title.chars().count() <= 500 && !title.contains("://")).then(|| title.to_owned())
+}
+
+async fn open_link_title(secret: &str, link: &SharedLink) -> Option<(String, String)> {
+    let query = match link {
+        SharedLink::Question(id) => format!("https://www.zhihu.com/question/{id}"),
+        SharedLink::Answer(id) => format!("https://www.zhihu.com/answer/{id}"),
+    };
+    let data = crate::zhihu_open::get("content/zhihu_search", secret, &[("Query", &query), ("Count", "5")]).await.ok()?;
+    data["Items"].as_array()?.iter().find_map(|row| {
+        let url = reqwest::Url::parse(row["Url"].as_str()?).ok()?;
+        let SharedLink::Question(qid) = parse_shared_link(url.as_str()).ok()? else { return None };
+        let matches = match link {
+            SharedLink::Question(id) => id == &qid,
+            SharedLink::Answer(id) => url.path().trim_end_matches('/').ends_with(&format!("/answer/{id}")),
+        };
+        let title = strip_html(row["Title"].as_str()?);
+        (matches && !title.is_empty()).then_some((qid, title))
+    })
+}
+
 pub async fn import_questions(state: &AppState, text: &str) -> Result<Vec<Value>> {
     anyhow::ensure!(text.len() <= 64000, "分享文本过长");
     let normalized = text.replace("\\:", ":").replace("\\.", ".");
     let urls = share_urls(&normalized);
     anyhow::ensure!(!urls.is_empty() && urls.len() <= 10, "请粘贴 1–10 条知乎分享链接");
     let (account_id, _, client) = account_client(state).await?;
+    let open = ZhihuOpenSettings::load(&*state.db.lock().await)?;
+    let shared_title = (urls.len() == 1).then(|| share_title(&normalized, urls[0])).flatten();
     let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for url in urls {
-        let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            let question_id = match parse_shared_link(url)? {
-                SharedLink::Question(id) => id,
-                SharedLink::Answer(id) => client.question_from_answer(&id).await?,
+        let result: Result<Option<String>> = async {
+            let link = parse_shared_link(url)?;
+            let mut official = None;
+            let question_id = match &link {
+                SharedLink::Question(id) => id.clone(),
+                SharedLink::Answer(id) => {
+                    let cached: Option<String> = state.db.lock().await.conn.query_row(
+                        "SELECT question_id FROM creator_answers WHERE account_id=?1 AND answer_id=?2 AND question_id<>''",
+                        params![account_id,id], |row| row.get(0)).optional()?;
+                    if let Some(cached) = cached { cached }
+                    else {
+                        if open.enabled && !open.secret.is_empty() { official = open_link_title(&open.secret, &link).await; }
+                        match &official {
+                            Some((qid, _)) => qid.clone(),
+                            None => client.question_from_answer(id).await.map_err(|_| anyhow::anyhow!("无法定位回答所属的问题，请粘贴含 /question/ 的完整链接"))?,
+                        }
+                    }
+                }
             };
             if seen.contains(&question_id) {
                 return Ok(None);
@@ -281,7 +345,17 @@ pub async fn import_questions(state: &AppState, text: &str) -> Result<Vec<Value>
                     return Ok(Some(id));
                 }
             }
-            let (question, created, _) = client.question_details(&question_id, "imported").await?;
+            if matches!(link, SharedLink::Question(_)) && open.enabled && !open.secret.is_empty() {
+                official = open_link_title(&open.secret, &link).await;
+            }
+            let (question, created) = if let Some((_, title)) = official {
+                (imported_link(&question_id, title), 0)
+            } else {
+                match tokio::time::timeout(std::time::Duration::from_secs(10), client.question_details(&question_id, "imported")).await {
+                    Ok(Ok((question, created, _))) => (question, created),
+                    _ => (imported_link(&question_id, shared_title.clone().unwrap_or_else(|| format!("待补题目 · {question_id}"))), 0),
+                }
+            };
             let db = state.db.lock().await;
             anyhow::ensure!(account_identity(&db.conn)?.0 == account_id, "知乎账号已切换，请重试");
             if let Some(id) = pin_existing(&db.conn, &account_id, &question_id)? {
@@ -292,10 +366,13 @@ pub async fn import_questions(state: &AppState, text: &str) -> Result<Vec<Value>
             let (id, _) = insert_question(&db.conn, &question, created, &terms)?;
             seen.insert(question_id);
             Ok(Some(id))
-        }).await;
-        let result: Result<Option<String>> = result.unwrap_or_else(|_| Err(anyhow::anyhow!("读取知乎问题超时")));
+        }.await;
         results.push(match result {
-            Ok(Some(id)) => json!({"url": url, "id": id}),
+            Ok(Some(id)) => {
+                let needs_title: bool = state.db.lock().await.conn.query_row(
+                    "SELECT title=('待补题目 · '||question_id) FROM questions WHERE id=?1", [&id], |r| r.get(0))?;
+                json!({"url": url, "id": id, "needsTitle": needs_title})
+            },
             Ok(None) => continue,
             Err(error) => json!({"url": url, "error": error.to_string()}),
         });
@@ -342,19 +419,47 @@ async fn discover_questions_inner(state: &AppState, client: &ZhihuClient, job: &
     terms.sort_by(|left, right| right.weight.total_cmp(&left.weight));
     let topics: Vec<_> = terms.iter().filter(|term| !term.label.trim().is_empty()).take(4).map(|term| term.label.clone()).collect();
     job_step(state, job, "检索知乎", 0.25, "按画像检索近期问题").await;
-    let payload = json!({"topics": topics, "zhihuAccessSecret": secret});
-    let (native, found) = tokio::join!(search_native(client, topics), agent_stage(state, "/v1/questions/discover", &payload, 30));
-    anyhow::ensure!(native.is_ok() || found.is_ok(), "暂时无法检索知乎问题，请检查网络或稍后重试");
-    let external: Vec<_> = found.unwrap_or(Value::Null)["urls"].as_array().into_iter().flatten().filter_map(Value::as_str)
-        .filter_map(|url| match parse_shared_link(url) { Ok(SharedLink::Question(id)) => Some(id), _ => None }).collect();
-    let native = native.unwrap_or_default();
+    let mut groups = Vec::new();
+    let mut official = std::collections::HashMap::new();
+    for topic in topics {
+        let mut ids = Vec::new();
+        if !secret.is_empty() {
+            if let Ok(data) = crate::zhihu_open::get("content/zhihu_search", &secret,
+                &[("Query", &topic), ("Count", "8"), ("SortBy", "CreateTime:desc")]).await {
+                for item in data["Items"].as_array().into_iter().flatten() {
+                    let Ok(SharedLink::Question(id)) = parse_shared_link(item["Url"].as_str().unwrap_or_default()) else { continue };
+                    ids.push(id.clone());
+                    if !item["ContentType"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("question")) { continue; }
+                    let title = strip_html(item["Title"].as_str().unwrap_or_default());
+                    let created = item["CreateTime"].as_i64().unwrap_or_default();
+                    let activity = item["VoteUpCount"].as_i64().unwrap_or_default() + item["CommentCount"].as_i64().unwrap_or_default();
+                    if !title.is_empty() && created > 0 && activity > 0 {
+                        let mut question = imported_link(&id, title);
+                        question.source = "discovered".into();
+                        question.excerpt = strip_html(item["ContentText"].as_str().unwrap_or_default());
+                        official.insert(id,(question,created,activity as f64));
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            ids = tokio::time::timeout(std::time::Duration::from_secs(8),client.search_recent_questions(&topic))
+                .await.ok().and_then(Result::ok).unwrap_or_default();
+        }
+        if ids.is_empty() {
+            let found = agent_stage(state, "/v1/questions/discover", &json!({"topics":[topic]}), 20).await?;
+            ids.extend(found["urls"].as_array().into_iter().flatten().filter_map(|value|
+                match parse_shared_link(value.as_str()?).ok()? { SharedLink::Question(id) => Some(id), _ => None }));
+        }
+        groups.push(ids);
+    }
     let mut seen = std::collections::HashSet::new();
     let mut checks = tokio::task::JoinSet::new();
     let mut ids = Vec::new();
     {
         let db = state.db.lock().await;
-        for index in 0..native.len().max(external.len()) {
-            for id in [native.get(index), external.get(index)].into_iter().flatten() {
+        for index in 0..groups.iter().map(Vec::len).max().unwrap_or(0) {
+            for id in groups.iter().filter_map(|group| group.get(index)) {
                 if seen.insert(id.clone()) && !is_answered(&db.conn, account_id, id)? && existing_question(&db.conn, id)?.is_none() {
                     ids.push(id.clone());
                 }
@@ -368,6 +473,13 @@ async fn discover_questions_inner(state: &AppState, client: &ZhihuClient, job: &
     let candidates = ids.len();
     for group in ids.chunks(4).take(5) {
         for id in group {
+            if let Some((question,created,activity)) = official.remove(id) {
+                readable += 1;
+                if let Some(score) = score_activity(&question,created,activity,now,&terms) {
+                    ranked.push((score,question,created));
+                }
+                continue;
+            }
             let client = client.clone();
             let id = id.clone();
             checks.spawn(async move { tokio::time::timeout(std::time::Duration::from_secs(9), client.question_details(&id, "discovered")).await });
@@ -398,28 +510,16 @@ async fn discover_questions_inner(state: &AppState, client: &ZhihuClient, job: &
         else { format!("已加入 {added} 个近期相关问题，不会自动拟稿{note}") })
 }
 
-async fn search_native(client: &ZhihuClient, topics: Vec<String>) -> Result<Vec<String>> {
-    let mut searches = tokio::task::JoinSet::new();
-    for (index, topic) in topics.into_iter().enumerate() {
-        let client = client.clone();
-        searches.spawn(async move { (index, tokio::time::timeout(std::time::Duration::from_secs(8), client.search_recent_questions(&topic)).await) });
-    }
-    let mut groups = Vec::new();
-    while let Some(result) = searches.join_next().await {
-        if let Ok((index, Ok(Ok(ids)))) = result { groups.push((index, ids)); }
-    }
-    anyhow::ensure!(!groups.is_empty(), "知乎站内检索暂不可用");
-    groups.sort_by_key(|(index, _)| *index);
-    Ok((0..groups.iter().map(|(_, ids)| ids.len()).max().unwrap_or(0))
-        .flat_map(|position| groups.iter().filter_map(move |(_, ids)| ids.get(position).cloned())).collect())
+fn discovery_score(question: &RawQuestion, created: i64, views: i64, now: i64, terms: &[ProfileTerm]) -> Option<f64> {
+    let activity = question.follower_count.max(0) as f64 + 2.0 * question.answer_count.max(0) as f64
+        + views.max(0) as f64 / 100.0;
+    score_activity(question,created,activity,now,terms)
 }
 
-fn discovery_score(question: &RawQuestion, created: i64, views: i64, now: i64, terms: &[ProfileTerm]) -> Option<f64> {
+fn score_activity(question: &RawQuestion, created: i64, activity: f64, now: i64, terms: &[ProfileTerm]) -> Option<f64> {
     let age = now.checked_sub(created)?;
     if !(0..=90 * 86400).contains(&age) { return None; }
     let (_, _, fit) = classify(&question.title, &question.tags, terms);
-    let activity = question.follower_count.max(0) as f64 + 2.0 * question.answer_count.max(0) as f64
-        + views.max(0) as f64 / 100.0;
     (fit > 0.0 && activity > 0.0).then(|| fit * 3.0 + activity.ln_1p() / 5.0 - age as f64 / (90.0 * 86400.0))
 }
 
@@ -570,17 +670,17 @@ pub async fn sync_after_login(state: &crate::state::Shared, expected: Option<&st
     }
     let job = job_start(state, "sync", None, "登录后同步知乎问题").await;
     let result = async {
-        if client.require_web_session().is_ok() {
-            if let Ok(report) = sync_inner(state, &job, Some(3), true, Some(&session)).await {
-                return Ok(report.message);
-            }
-        }
         let official_error = if let Some(secret) = secret {
             match sync_recommended_questions(state, &job, &session, &account, &secret).await {
                 Ok(message) => return Ok(message),
                 Err(error) => Some(error),
             }
         } else { None };
+        if client.require_web_session().is_ok() {
+            if let Ok(report) = sync_inner(state, &job, Some(3), true, Some(&session)).await {
+                return Ok(report.message);
+            }
+        }
         let terms = {
             let db = state.db.lock().await;
             ensure_current_session(&db.conn, &session)?;
@@ -609,6 +709,7 @@ async fn sync_recommended_questions(state: &AppState, job: &str, session: &str, 
     job_step(state, job, "同步推荐", 0.4, "正在读取知乎推荐问题").await;
     let result = crate::zhihu_open::get("user/question_recommendations", secret, &[("Count", "10")]).await?;
     let items = result["Items"].as_array().ok_or_else(|| anyhow::anyhow!("知乎没有返回推荐列表"))?;
+    anyhow::ensure!(!items.is_empty(), "知乎暂未返回推荐问题");
     let mut db = state.db.lock().await;
     let tx = db.conn.transaction()?;
     ensure_current_session(&tx, session)?;
@@ -788,14 +889,14 @@ async fn sync_inner(
 
 // ---------------- 画像分析 ----------------
 
-pub async fn run_profile_job(state: &AppState, job: String) -> Result<()> {
+pub async fn run_profile_job(state: &AppState, job: String, depth: crate::profile::Depth) -> Result<()> {
     {
         let db = state.db.lock().await;
         let _ = db
             .conn
             .execute("UPDATE profile_meta SET status='running' WHERE id=1", []);
     }
-    let r = profile_inner(state, &job).await;
+    let r = profile_inner(state, &job, depth).await;
     match &r {
         Ok(_) => job_end(state, &job, true, "领域画像已更新").await,
         Err(e) => {
@@ -811,99 +912,8 @@ pub async fn run_profile_job(state: &AppState, job: String) -> Result<()> {
     r
 }
 
-async fn profile_inner(state: &AppState, job: &str) -> Result<()> {
-    let (url_token, account_id, open_settings, client) = {
-        let db = state.db.lock().await;
-        let (account_id, token) = account_identity(&db.conn)?;
-        (token, account_id, ZhihuOpenSettings::load(&db)?, crate::state::zhihu_client_from_db(&db)?)
-    };
-
-    job_step(state, job, "获取创作样本", 0.16, "正在读取账号的公开创作").await;
-    let (answers, articles) = if client.require_web_session().is_ok() && !url_token.is_empty() {
-        let (answers, articles) = tokio::join!(client.my_answers(&url_token, 3), client.my_articles(&url_token, 2));
-        let answers = answers.unwrap_or_default();
-        remember_answers(&state.db.lock().await.conn, &account_id, &answers)?;
-        (answers, articles.unwrap_or_default())
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let mut samples: Vec<Value> = answers
-        .iter()
-        .map(|a| {
-            json!({
-                "kind": "answer",
-                "title": a.pointer("/question/title").and_then(|x| x.as_str()).unwrap_or(""),
-                "text": sample_text(a),
-                "voteups": a.get("voteup_count").and_then(|x| x.as_i64()).unwrap_or(0),
-            })
-        })
-        .chain(articles.iter().map(|a| {
-            json!({
-                "kind": "article",
-                "title": a.get("title").and_then(|x| x.as_str()).unwrap_or(""),
-                "text": sample_text(a),
-                "voteups": a.get("voteup_count").and_then(|x| x.as_i64()).unwrap_or(0),
-            })
-        }))
-        .collect();
-
-    let official = crate::oauth::profile_samples(state, &account_id).await;
-    let official_error = official.as_ref().err().map(ToString::to_string);
-    if let Ok(official) = official {
-        samples.extend(official);
-    }
-    if open_settings.profile_enabled(&account_id) {
-        job_step(state, job, "整理样本", 0.46, "补充知乎开放平台公开创作摘要").await;
-        let payload = json!({ "zhihuAccessSecret": open_settings.secret });
-        if let Ok(official) = agent_stage(state, "/v1/zhihu-open/profile", &payload, 14).await {
-            let mut seen = samples.iter().map(|sample| (
-                sample["kind"].as_str().unwrap_or_default().to_owned(),
-                sample["title"].as_str().unwrap_or_default().trim().to_owned(),
-            )).collect::<std::collections::HashSet<_>>();
-            for (kind, limit) in [("answer", 12), ("article", 8)] {
-                if let Some(items) = official[kind].as_array() {
-                    samples.extend(items.iter().filter(|sample| {
-                        let title = sample["title"].as_str().unwrap_or_default().trim();
-                        seen.insert((kind.to_owned(), title.to_owned()))
-                    }).take(limit).cloned());
-                }
-            }
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    samples.retain(|sample| {
-        seen.insert((sample["kind"].as_str().unwrap_or_default().to_owned(),
-                     sample["title"].as_str().unwrap_or_default().trim().to_owned()))
-    });
-    let sample = samples.len();
-    if sample == 0 {
-        if let Some(error) = official_error {
-            anyhow::bail!("未获取到公开创作样本：{error}");
-        }
-    }
-    anyhow::ensure!(sample > 0, "未获取到公开创作样本，请确认账号有公开内容且已授权读取");
-
-    job_step(
-        state,
-        job,
-        "整理样本",
-        0.5,
-        &format!("正在整理 {} 条历史内容", sample),
-    )
-    .await;
-    job_step(state, job, "模型归纳", 0.58, "正在归纳主领域、边界与文风").await;
-
-    let model = {
-        let db = state.db.lock().await;
-        load_model(&db)
-    };
-    let payload = json!({
-        "samples": samples,
-        "model": model,
-        "display_name": { "name": "" },
-    });
-    let resp = state.agent.post("/v1/profile", &payload).await?;
-    agent_ok(&resp)?;
+async fn profile_inner(state: &AppState, job: &str, depth: crate::profile::Depth) -> Result<()> {
+    let (account_id, sample, resp) = crate::profile::analyze(state, job, depth).await?;
     job_step(state, job, "提取词条", 0.76, "正在提取关键词与可迁移领域").await;
 
     let summary = resp
@@ -1008,7 +1018,7 @@ async fn profile_inner(state: &AppState, job: &str) -> Result<()> {
             "profile",
             None,
             "更新领域画像与文风档案",
-            &format!("基于 {sample} 篇内容"),
+            "已更新待答问题的领域和契合度",
         );
     }
 
@@ -1016,18 +1026,6 @@ async fn profile_inner(state: &AppState, job: &str) -> Result<()> {
     job_step(state, job, "关联来源", 0.9, "正在关联对应的权威平台").await;
     let _ = run_discover_sources(state).await;
     Ok(())
-}
-
-fn sample_text(value: &Value) -> String {
-    value
-        .get("content")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| value.get("excerpt").and_then(Value::as_str))
-        .unwrap_or_default()
-        .chars()
-        .take(32000)
-        .collect()
 }
 
 // ---------------- 权威平台 ----------------
@@ -1153,13 +1151,14 @@ pub async fn start_research(state: &crate::state::Shared, question_id: &str, dir
         {
             return Ok(existing);
         }
-        let (status, bucket, source, answered): (String, String, String, bool) = tx
+        let (status, bucket, source, answered, needs_title): (String, String, String, bool, bool) = tx
             .query_row(
-                &format!("SELECT status, bucket, source, {IS_ANSWERED} FROM questions q WHERE id=?1"),
+                &format!("SELECT status, bucket, source, {IS_ANSWERED}, title=('待补题目 · '||question_id) FROM questions q WHERE id=?1"),
                 params![question_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .map_err(|_| anyhow::anyhow!("问题不存在"))?;
+        anyhow::ensure!(!needs_title, "请先在写作台补全题目，再开始拟稿");
         let checkpoint = tx
             .query_row(
                 "SELECT drafted FROM research_checkpoints WHERE question_id=?1",

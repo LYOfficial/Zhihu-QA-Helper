@@ -3,10 +3,11 @@
 import { useThemeCopy } from "@/lib/theme";
 
 import React from "react";
+import Link from "next/link";
 import { api } from "@/lib/api";
 import { Modal, Spinner } from "./ui";
 
-type Result = { url: string; id?: string; error?: string };
+type Result = { url: string; id?: string; needsTitle?: boolean; error?: string };
 
 export default function ImportQuestions({ onImported }: { onImported: () => void }) {
   const t = useThemeCopy();
@@ -44,10 +45,13 @@ export default function ImportQuestions({ onImported }: { onImported: () => void
             value={text} disabled={busy} onChange={(event) => setText(event.target.value)}
             placeholder={"如何评价某部作品？ - 知乎\nhttps://www.zhihu.com/question/123456789\nhttps://www.zhihu.com/answer/987654321"} />
         </div>
-        <p className="hint">回答链接会定位到原问题；专栏文章不会导入。导入成功的问题会置顶，不会自动拟稿。</p>
+        <p className="hint">回答链接会定位到原问题；专栏文章不会导入。链接导入后会置顶。知乎未返回标题时，可在写作台补全题目。</p>
         {error && <p role="alert">{error}</p>}
         {results.length > 0 && <div className="import-results" role="status">
           <strong>已导入或置顶 {results.filter((item) => item.id).length} 个问题</strong>
+          {results.filter((item) => item.needsTitle).map(item => <p key={item.id} className="hint">
+            链接已保存，知乎暂未返回题目标题。<Link className="text-action" href={"/desk?id=" + item.id}>去写作台补全题目 ›</Link>
+          </p>)}
           {results.filter((item) => item.error).map((item) => <p key={item.url} className="hint">{item.error}：{item.url}</p>)}
         </div>}
         <div className="dialog-actions">
